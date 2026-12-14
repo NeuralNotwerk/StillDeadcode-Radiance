@@ -133,6 +133,8 @@ struct ReadP {
     long down_rb, up_rb;         /* stored E4M3 row bytes */
     int up_g;                    /* mix_up's scale group (lr / 4) */
     int q_i8, rq_i8;
+    float* dpart;                /* scratch [ks, M, lr]: split-K partials of down, or null */
+    int ks;                      /* down split-K count (RADIANCE_HC_DOWN_SPLITK), 1 = none */
 };
 
 __global__ __launch_bounds__(kNormThr) void hc_norm_kernel(ReadP P) {
@@ -440,6 +442,7 @@ __device__ __forceinline__ float hc_dot2h(uint32_t a, uint32_t b) {
  * of the tile's rows (fp16 pairs from N) and of its outputs' W_down rows (from the E4M3 codes) in
  * LDS; thread (tr, tc) sums rows tr, tr + 16 against outputs tc + 16 j in K order, one pair at a
  * time, and folds each 128-value scale group's partial into the output sum. */
+template <bool SPLIT>
 __global__ __launch_bounds__(kHtThr) void hc_down_h16_kernel(ReadP P) {
     __shared__ uint32_t sA[kHtRows][kHtDownK / 2 + 1];
     __shared__ uint32_t sB[kHtDownCols][kHtDownK / 2 + 1];
@@ -452,7 +455,9 @@ __global__ __launch_bounds__(kHtThr) void hc_down_h16_kernel(ReadP P) {
     for (int r = 0; r < 2; ++r)
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[r][j] = part[r][j] = 0.0f;
-    for (long k0 = 0; k0 < P.hn; k0 += kHtDownK) {
+    const long kspan = SPLIT ? P.hn / P.ks : P.hn;
+    const long kbeg = SPLIT ? (long)blockIdx.z * kspan : 0, kend = kbeg + kspan;
+    for (long k0 = kbeg; k0 < kend; k0 += kHtDownK) {
         {   /* N: a row's 64 values are eight threads' eight. */
             const int r = t >> 3, c8 = (t & 7) * 8;
             const long m = m0 + r;
@@ -506,10 +511,39 @@ __global__ __launch_bounds__(kHtThr) void hc_down_h16_kernel(ReadP P) {
         for (int j = 0; j < 4; ++j) {
             const long m = m0 + tr + 16 * r, jj = j0 + tc + 16 * j;
             if (m < P.M && jj < P.lr) {
-                const float a = __fdiv_rn(acc[r][j], (float)P.hc);
-                P.d[m * P.lr + jj] = hc_bfr(__fmul_rn(a, hc_sigmoid(a)));
+                if (SPLIT) {
+                    P.dpart[((long)blockIdx.z * P.M + m) * P.lr + jj] = acc[r][j];
+                } else {
+                    const float a = __fdiv_rn(acc[r][j], (float)P.hc);
+                    P.d[m * P.lr + jj] = hc_bfr(__fmul_rn(a, hc_sigmoid(a)));
+                }
             }
         }
+}
+
+/* RADIANCE_HC_DOWN_SPLITK=ks (2, 4 or 8; off by default): down's grid is lr / 64 x M / 32
+ * workgroups, 64 at a 512-row prefill read and 128 at 1024 on a 60-CU card, each walking all
+ * hc*n = 8192 K values in 128 barriered steps, so the launch is latency-bound and nearly flat in
+ * M. Split, each workgroup takes hc*n / ks of K (whole scale groups) and stores its f32 sum; this
+ * kernel adds the ks partials in z order and applies the epilogue. The sum order changes (per
+ * split, then across splits), so d agrees with the unsplit path to f32 rounding, not bit for bit.
+ * shortcut: an environment gate while the split is measured. */
+__global__ __launch_bounds__(256) void hc_down_fin_kernel(ReadP P) {
+    const long i = (long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= P.M * P.lr) return;
+    float acc = P.dpart[i];
+    for (int z = 1; z < P.ks; ++z) acc = __fadd_rn(acc, P.dpart[(long)z * P.M * P.lr + i]);
+    const float a = __fdiv_rn(acc, (float)P.hc);
+    P.d[i] = hc_bfr(__fmul_rn(a, hc_sigmoid(a)));
+}
+
+int hc_down_splitk() {
+    static const int ks = [] {
+        const char* v = std::getenv("RADIANCE_HC_DOWN_SPLITK");
+        const int k = v ? std::atoi(v) : 1;
+        return k == 2 || k == 4 || k == 8 ? k : 1;
+    }();
+    return ks;
 }
 
 /* hc_q8_group for half a 256-thread block: t is the thread's index in its half, red its half's
@@ -825,7 +859,9 @@ int64_t align256(int64_t v) { return (v + 255) & ~(int64_t)255; }
 /* Scratch at M rows: N, then d, then (up to kSmallM rows) the gates. */
 int64_t read_scratch(long long M, long long hn, long long lr) {
     const long long Ms = M < kSmallM ? M : kSmallM;
-    return align256(M * hn * 2) + align256(M * lr * 4) + Ms * hn * 2;
+    const long long ks = hc_down_splitk();
+    return align256(M * hn * 2) + align256(M * lr * 4) + align256(Ms * hn * 2) +
+           (ks > 1 && M > kSmallM ? ks * M * lr * 4 : 0);
 }
 
 bool contig_rows(const RadTensor* t) { return t && t->data && gen_contig(t); }
@@ -1030,6 +1066,15 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
     P.N = (uint16_t*)a->scratch;
     P.d = (float*)((char*)a->scratch + needN);
     P.G = (uint16_t*)((char*)a->scratch + needN + needD);
+    {
+        const long long Ms = M < kSmallM ? M : kSmallM;
+        P.ks = hc_down_splitk();
+        P.dpart = P.ks > 1 && M > kSmallM
+                      ? (float*)((char*)a->scratch + needN + needD + align256(Ms * hn * 2))
+                      : nullptr;
+        if (P.dpart && hn % (P.ks * rad_gpu_hc8::kDownGroup)) { P.ks = 1; P.dpart = nullptr; }
+        if (!P.dpart) P.ks = 1;
+    }
     if (M > 0x7fffffffLL) return GEN_NO(RAD_E_SHAPE);
 
     hipStream_t st = (hipStream_t)stream;
@@ -1068,9 +1113,18 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
         /* lr a multiple of 128: down's tiles are whole 64-output tiles' worth of rows to stage
          * (the last guarded), mix_up's group (lr / 4) a whole number of 32-value steps. */
         const unsigned rb_ht = (unsigned)((M + kHtRows - 1) / kHtRows);
-        GEN_KLAUNCH(GEN_KNAME(hc_down_h16_kernel),
-                    dim3((unsigned)((lr + kHtDownCols - 1) / kHtDownCols), rb_ht), dim3(kHtThr),
-                    st, P);
+        if (P.ks > 1) {
+            GEN_KLAUNCH(GEN_KNAME(hc_down_h16_kernel<true>),
+                        dim3((unsigned)((lr + kHtDownCols - 1) / kHtDownCols), rb_ht,
+                             (unsigned)P.ks),
+                        dim3(kHtThr), st, P);
+            GEN_KLAUNCH(GEN_KNAME(hc_down_fin_kernel),
+                        dim3((unsigned)((M * lr + 255) / 256)), dim3(256), st, P);
+        } else {
+            GEN_KLAUNCH(GEN_KNAME(hc_down_h16_kernel<false>),
+                        dim3((unsigned)((lr + kHtDownCols - 1) / kHtDownCols), rb_ht),
+                        dim3(kHtThr), st, P);
+        }
         if (tm) tm->mark(2);
         GEN_KLAUNCH(GEN_KNAME(hc_mix_h16_kernel), dim3((unsigned)(n / kHtMixCols), rb_ht),
                     dim3(kHtThr), st, P);
