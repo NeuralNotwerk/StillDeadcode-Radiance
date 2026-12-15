@@ -73,6 +73,7 @@ struct MoeP {
     long T, AR;
     int N, fy, n_expert, top_k, cshift, a_sorted, a_shift, run_tiles, parts;
     int epar;                         /* moe_iqr_expert_kernel: workgroups an expert (passes strided) */
+    long rmin, rmax;                  /* expert kernels: only experts with rmin .. rmax rows (the split) */
 };
 
 /* n bits (n <= 25) of a dword array from bit `pos`; every argument a compile-time constant once
@@ -813,6 +814,7 @@ __global__ __launch_bounds__(kGroups * 32, 2) void moe_iqr_expert_kernel(MoeP P)
      * epar workgroups at once; each row is still one pass's, summed in the same order. */
     const int e = bx % P.n_expert, p0 = bx / P.n_expert;
     const long lo = P.off[e], hi = P.off[e + 1];
+    if (hi - lo < P.rmin || hi - lo > P.rmax) return;   /* the other launch's expert */
     if (lo + (long)p0 * kERows >= hi) return;
 
     const Cls C = cls_at(P, e & ((1 << P.cshift) - 1));
@@ -1234,6 +1236,7 @@ __device__ __forceinline__ void expert1w128_body(const MoeP& P) {
     }
     const int e = bx % P.n_expert, p0 = bx / P.n_expert;
     const long lo = P.off[e], hi = P.off[e + 1];
+    if (hi - lo < P.rmin || hi - lo > P.rmax) return;   /* the other launch's expert */
     if (lo + (long)p0 * R >= hi) return;
 
     const Cls C = cls_at(P, e & ((1 << P.cshift) - 1));
@@ -1519,6 +1522,8 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
         }();
         P.epar = epar;
     }
+    P.rmin = 0;
+    P.rmax = 0x7fffffffffffffffL;
     P.n_expert = (int)n_expert; P.top_k = (int)top_k;
     P.cshift = ncls == 4 ? 2 : 1;
     P.a_sorted = a_sorted ? 1 : 0;
@@ -1534,6 +1539,19 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
     const int q1v = expert ? moe_expert_1w128() : 0;
     const bool expert1w128 = q1v != 0;
     const long long q1rows = q1v == 3 ? 8 : 16;
+    /* RADIANCE_MOE_EXPERT_1W128_SPLIT=S (with RADIANCE_MOE_EXPERT_1W128; off by default): split the
+     * call by each expert's row count instead of giving every expert to one kernel. Experts with at
+     * most S rows go to the one-wave kernel (epar 1; with S <= its rows a pass, one pass and one
+     * decode each, where it is fastest), the rest to moe_iqr_expert_kernel (its 64-row passes
+     * decode a hot expert's tiles a quarter as often). Two launches on one stream; every row is
+     * written by exactly one of them, each bit-identical to the expert kernel, so the call is too.
+     * The one-wave launch also zeroes the rows outside every expert. */
+    static const long long q1split = [] {
+        const char* v = std::getenv("RADIANCE_MOE_EXPERT_1W128_SPLIT");
+        const long long n = v ? std::atoll(v) : 0;
+        return n > 0 ? n : 0;
+    }();
+    const bool split = expert1w128 && q1split > 0;
     const bool expert1w = expert && !expert1w128 && moe_expert_1w_on();
     const long long tiles = N / 16;
     const dim3 grid = expert1w128
@@ -1553,16 +1571,27 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
     if (grid.y > 65535) return GEN_NO(RAD_E_SHAPE);
     const dim3 block(expert1w || expert1w128 ? 64 : kGroups * 32);
     hipStream_t st = (hipStream_t)stream;
+    MoeP P1 = P, P2 = P;
+    dim3 grid1 = grid, grid2 = grid;
+    const dim3 block2(kGroups * 32);
+    if (split) {
+        P1.epar = 1;
+        P1.rmax = q1split;
+        grid1 = dim3((unsigned)(n_expert + (T + q1rows - 1) / q1rows), grid.y);
+        P2.rmin = q1split + 1;
+        grid2 = dim3((unsigned)(n_expert * P.epar), grid.y);   /* no zeroing workgroups */
+    }
 #define GEN_MOEIQR_CASE(b_, l_)                                                                    \
     else if (fm.bits == b_ && fm.L == l_) {                                                       \
-        if (q1v == 1) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128_kernel<b_, l_>), grid, block, st, P); \
-        else if (q1v == 2) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128w1_kernel<b_, l_>), grid, block, st, P); \
-        else if (q1v == 3) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128r8_kernel<b_, l_>), grid, block, st, P); \
+        if (q1v == 1) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128_kernel<b_, l_>), grid1, block, st, P1); \
+        else if (q1v == 2) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128w1_kernel<b_, l_>), grid1, block, st, P1); \
+        else if (q1v == 3) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128r8_kernel<b_, l_>), grid1, block, st, P1); \
         else if (expert1w) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w_kernel<b_, l_>), grid, block, st, P); \
         else if (expert) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_kernel<b_, l_>), grid, block, st, P); \
         else if (tiled) GEN_KLAUNCH(GEN_KNAME(moe_iqr_tiled_kernel<b_, l_>), grid, block, st, P); \
         else if (grouped) GEN_KLAUNCH(GEN_KNAME(moe_iqr_grouped_kernel<b_, l_>), grid, block, st, P); \
         else GEN_KLAUNCH(GEN_KNAME(moe_iqr_kernel<b_, l_, 1>), grid, block, st, P);               \
+        if (split) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_kernel<b_, l_>), grid2, block2, st, P2);  \
     }
     if (false) {}
     GEN_MOEIQR_CASE(2, 16) GEN_MOEIQR_CASE(3, 16) GEN_MOEIQR_CASE(4, 16)
