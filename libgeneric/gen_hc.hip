@@ -578,7 +578,11 @@ __device__ __forceinline__ void hc_q8_half(const float* v, int t, float* red, vo
  * time, a 128-thread half a row. LDS: the product's tiles, then x's tile, in one buffer. */
 constexpr int kHtMixLds = kHtRows * kHtMixCols + 2 * kHtMixCols;
 static_assert((kHtRows + kHtMixCols) * (kHtMixK / 2 + 1) <= kHtMixLds, "mix tiles fit");
-__global__ __launch_bounds__(kHtThr) void hc_mix_h16_kernel(ReadP P) {
+/* OCC: the waves a SIMD the compiler must leave room for (RADIANCE_HC_MIX_OCC=3 asks for 3: at most
+ * 84 VGPRs, and three of these tiles' 17.4 KiB of LDS fit a CU). The code is the same and only its
+ * register allocation differs, so the bytes are too. */
+template <int OCC, int UNR>
+__global__ __launch_bounds__(kHtThr, OCC) void hc_mix_h16_kernel(ReadP P) {
     __shared__ float smem[kHtMixLds];
     uint32_t (*sA)[kHtMixK / 2 + 1] = reinterpret_cast<uint32_t (*)[kHtMixK / 2 + 1]>(smem);
     uint32_t (*sB)[kHtMixK / 2 + 1] = sA + kHtRows;
@@ -617,7 +621,7 @@ __global__ __launch_bounds__(kHtThr) void hc_mix_h16_kernel(ReadP P) {
                     hc_e4m3_h16x4(cc[q], sB[r][c16 / 2 + 2 * q], sB[r][c16 / 2 + 2 * q + 1]);
             }
             __syncthreads();
-#pragma unroll 4
+#pragma unroll UNR
             for (int kp = 0; kp < kHtMixK / 2; ++kp) {
                 const uint32_t a0 = sA[tr][kp], a1 = sA[tr + 16][kp];
 #pragma unroll
@@ -689,6 +693,138 @@ __global__ __launch_bounds__(kHtThr) void hc_mix_h16_kernel(ReadP P) {
             hc_q8_half(xv, ht, rh, P.rq, P.rs, m * P.n + i0, m * ngrp + g, P.rq_i8, live);
         }
         __syncthreads();
+    }
+}
+
+/* RADIANCE_HC_MIX_ROWS=64: off by default. hc_mix_h16_kernel's work for a 64-row x 128-channel
+ * tile: thread rows tr + 16 r for r < 4, so each W_up tile decoded into LDS serves twice the rows.
+ * Every output's sums run over the same K steps in the same order, each scale group folded at the
+ * same point, and the epilogue is the 32-row kernel's run on each half of the tile in turn through
+ * the same 32-row LDS buffer, so the bytes written are hc_mix_h16_kernel's.
+ * shortcut: an environment gate until the 64-row tile is measured on Vega 20 and kept or removed. */
+constexpr int kHtMixRows64 = 64;
+static_assert((kHtMixRows64 + kHtMixCols) * (kHtMixK / 2 + 1) <= kHtMixLds, "64-row mix tiles fit");
+__global__ __launch_bounds__(kHtThr) void hc_mix_h16_r64_kernel(ReadP P) {
+    __shared__ float smem[kHtMixLds];
+    uint32_t (*sA)[kHtMixK / 2 + 1] = reinterpret_cast<uint32_t (*)[kHtMixK / 2 + 1]>(smem);
+    uint32_t (*sB)[kHtMixK / 2 + 1] = sA + kHtMixRows64;
+    const int t = threadIdx.x, tr = t >> 4, tc = t & 15;
+    const long g = blockIdx.x, i0 = g * kHtMixCols;
+    const long m0 = (long)blockIdx.y * kHtMixRows64;
+    const uint8_t* up = (const uint8_t*)P.up;
+    float acc[4][8];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[r][j] = 0.0f;
+    for (int c = 0; c < P.hc; ++c) {
+        const long rb = (long)c * P.n + i0;
+        float gv[4][8], part[4][8];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) gv[r][j] = part[r][j] = 0.0f;
+        for (int k0 = 0; k0 < P.lr; k0 += kHtMixK) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {   /* d: 64 rows x 32 values, eight threads a row */
+                const int r = (t >> 3) + 32 * h, c4 = (t & 7) * 4;
+                const long m = m0 + r;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (m < P.M) v = *(const float4*)(P.d + m * P.lr + k0 + c4);
+                sA[r][c4 / 2] = hc_h16x2(v.x, v.y);
+                sA[r][c4 / 2 + 1] = hc_h16x2(v.z, v.w);
+            }
+            {
+                const int r = t >> 1, c16 = (t & 1) * 16;
+                const uint4 v = *(const uint4*)(up + (rb + r) * P.up_rb + k0 + c16);
+                const uint32_t cc[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    hc_e4m3_h16x4(cc[q], sB[r][c16 / 2 + 2 * q], sB[r][c16 / 2 + 2 * q + 1]);
+            }
+            __syncthreads();
+#pragma unroll 2
+            for (int kp = 0; kp < kHtMixK / 2; ++kp) {
+                uint32_t a[4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) a[r] = sA[tr + 16 * r][kp];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t b = sB[tc + 16 * j][kp];
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) part[r][j] = __fadd_rn(part[r][j], hc_dot2h(a[r], b));
+                }
+            }
+            __syncthreads();
+            if ((k0 + kHtMixK) % P.up_g == 0) {
+                const int q = k0 / P.up_g;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float sc =
+                        ((const float*)(up + (rb + tc + 16 * j) * P.up_rb + P.lr))[q];
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        gv[r][j] = __fadd_rn(gv[r][j], __fmul_rn(part[r][j], sc));
+                        part[r][j] = 0.0f;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const long m = m0 + tr + 16 * r;
+            if (m >= P.M) continue;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float nv = gen_bf2f(P.N[m * P.hn + rb + tc + 16 * j]);
+                acc[r][j] = __fadd_rn(acc[r][j], __fmul_rn(hc_bfr(hc_sigmoid(gv[r][j])), nv));
+            }
+        }
+    }
+
+    float* xs = smem;
+    float* red = smem + kHtRows * kHtMixCols;
+    const int h = t >> 7, ht = t & (kHtMixCols - 1);
+    const long ngrp = P.n / kHtMixCols;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const long hm0 = m0 + kHtRows * half;
+        const int rows = (int)((P.M - hm0) < kHtRows ? (P.M - hm0) : kHtRows);
+        if (rows <= 0) return;
+        __syncthreads();                    /* the product's tiles, or the previous half, are done */
+#pragma unroll
+        for (int rr2 = 0; rr2 < 2; ++rr2) {
+            const int r = 2 * half + rr2;
+            const long m = m0 + tr + 16 * r;
+            if (m >= P.M) continue;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t xb = gen_f2bf(__fdiv_rn(acc[r][j], (float)P.hc));
+                P.x[m * P.n + i0 + tc + 16 * j] = xb;
+                xs[(tr + 16 * rr2) * kHtMixCols + tc + 16 * j] = gen_bf2f(xb);
+            }
+        }
+        if (!P.q && !P.rq) continue;
+        __syncthreads();
+        for (int p = 0; p < rows; p += 2) {
+            const int rr = p + h;
+            const bool live = rr < rows;
+            const long m = hm0 + rr;
+            float* xv = xs + rr * kHtMixCols;
+            float* rh = red + h * kHtMixCols;
+            if (P.q) hc_q8_half(xv, ht, rh, P.q, P.s, m * P.n + i0, m * ngrp + g, P.q_i8, live);
+            if (P.rq) {
+                for (int hh = 1; hh < kHtMixCols; hh <<= 1) {
+                    const bool lo = (ht & hh) == 0;
+                    const float a = xv[lo ? ht : ht - hh], b = xv[lo ? ht + hh : ht];
+                    __syncthreads();
+                    xv[ht] = lo ? __fadd_rn(a, b) : __fsub_rn(a, b);
+                    __syncthreads();
+                }
+                hc_q8_half(xv, ht, rh, P.rq, P.rs, m * P.n + i0, m * ngrp + g, P.rq_i8, live);
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -897,6 +1033,26 @@ bool split_timing_on() {
  * reordering: see the kernels. bf16 mixing, decode-shaped reads and shapes the tiles do not
  * cover (lowrank not a multiple of 128) take the kernels above exactly as before.
  * shortcut: an environment gate until the fp16 path is measured on Vega 20 and kept or removed. */
+int hc_mix_occ() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_HC_MIX_OCC");
+        if (!e) return 1;
+        if (!std::strcmp(e, "3")) return 3;
+        if (!std::strcmp(e, "3u2")) return 32;
+        if (!std::strcmp(e, "3u1")) return 31;
+        return 1;
+    }();
+    return v;
+}
+
+bool hc_mix64_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_HC_MIX_ROWS");
+        return v && !std::strcmp(v, "64");
+    }();
+    return on;
+}
+
 bool hc_h16_on() {
     static const bool on = [] {
         const char* v = std::getenv("RADIANCE_HC_FP16_TILED");
@@ -1126,8 +1282,23 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
                         dim3(kHtThr), st, P);
         }
         if (tm) tm->mark(2);
-        GEN_KLAUNCH(GEN_KNAME(hc_mix_h16_kernel), dim3((unsigned)(n / kHtMixCols), rb_ht),
-                    dim3(kHtThr), st, P);
+        if (hc_mix64_on())
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_h16_r64_kernel),
+                        dim3((unsigned)(n / kHtMixCols),
+                             (unsigned)((M + kHtMixRows64 - 1) / kHtMixRows64)),
+                        dim3(kHtThr), st, P);
+        else if (hc_mix_occ() == 3)
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_h16_kernel<3, 4>), dim3((unsigned)(n / kHtMixCols), rb_ht),
+                        dim3(kHtThr), st, P);
+        else if (hc_mix_occ() == 32)
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_h16_kernel<3, 2>), dim3((unsigned)(n / kHtMixCols), rb_ht),
+                        dim3(kHtThr), st, P);
+        else if (hc_mix_occ() == 31)
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_h16_kernel<3, 1>), dim3((unsigned)(n / kHtMixCols), rb_ht),
+                        dim3(kHtThr), st, P);
+        else
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_h16_kernel<1, 4>), dim3((unsigned)(n / kHtMixCols), rb_ht),
+                        dim3(kHtThr), st, P);
     } else if (e4m3) {
         GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<true, kPrefillRows, kDownOuts>), gd, dim3(kDownThr),
                     st, P);
