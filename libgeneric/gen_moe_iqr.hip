@@ -1131,6 +1131,272 @@ __global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2, 2))) void
     }
 }
 
+/* RADIANCE_MOE_EXPERT_1W128 (with RADIANCE_MOE_IQR_EXPERT=1; off by default; takes precedence over
+ * RADIANCE_MOE_EXPERT_1W): moe_iqr_expert_kernel's work in one-wave workgroups that keep all eight
+ * column tiles (128 columns), so an activation word staged in LDS is still read by 128 columns, the
+ * reuse moe_iqr_expert1w_kernel gave up at 32 columns. One wave needs no s_barrier, so the next
+ * step's weight and activation loads fly while this step's dot runs (gfx906 drains vmcnt at every
+ * s_barrier).
+ *
+ * LDS is what one wave cannot afford at 128 columns: a whole 128-K block of eight decoded tiles is
+ * sB[128][33] (16.9 KB), and gfx906 has 64 KB a CU, so three waves a CU. So K is staged a quarter
+ * at a time (32 K bytes, 8 words a column): sB[128][9] + sA[R][9], about 5 KB a wave. The quarter
+ * also fits the decode: a lane of a unit holds 4 K bytes of its 16 tile rows (lanes 8 q .. 8 q + 7
+ * are quarter q), so a quarter of eight tiles is 64 lane segments, one a thread: thread t decodes
+ * tile t >> 3, segment 8 q + (t & 7).
+ *
+ * Thread (tr = t >> 4, tc = t & 15) owns rows tr + 4 i (i < RI) of an R = 4 RI row pass and
+ * columns 16 j + tc (j < 8). Its int32 sums run over the four quarters of a block, exact, and fold
+ * once a block: acc + (float)sub * (a_scale * cf[kb]), the expert kernel's chain and order, so the
+ * output is bit-identical to it whatever R and the occupancy target are.
+ *
+ * The value picks the build, as rows-a-pass / waves-a-SIMD target:
+ *   1 or 16/2  16 rows, two waves a SIMD (128 VGPRs; acc + sub alone are 64)
+ *   16/1       16 rows, one wave a SIMD (256 VGPRs: no spills; latency hidden by the prefetch)
+ *   8/2        8 rows, two waves a SIMD (half the registers; a hot expert takes twice the passes,
+ *              each decoding its tiles again)
+ * Anything else leaves it off. The quarter's K loop is unrolled 1 for 16/2 and 4 for the others:
+ * the fewest spills each (on ROCm 6.4 for gfx906, <3,16>: 16/2 47 spilled VGPRs, as many as the
+ * expert kernel's 44; 16/1 197 VGPRs, none spilled; 8/2 128 VGPRs, none spilled).
+ * shortcut: an environment gate while it is measured against the expert kernel. */
+constexpr int kQ1Pad = 9;                /* 8 words (32 K bytes) and one bank of padding */
+
+/* 0 = off, else 1 + the variant: 1 = 16/2, 2 = 16/1, 3 = 8/2. */
+int moe_expert_1w128() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_MOE_EXPERT_1W128");
+        if (!e) return 0;
+        if (!std::strcmp(e, "1") || !std::strcmp(e, "16/2")) return 1;
+        if (!std::strcmp(e, "16/1")) return 2;
+        if (!std::strcmp(e, "8/2")) return 3;
+        return 0;
+    }();
+    return v;
+}
+
+/* The thread's segment words of tile rows Q of one unit into dst[Q * kQ1Pad]. */
+template <uint32_t B, uint32_t L, uint32_t... Q>
+__device__ __forceinline__ void unit_words_q1(const uint32_t (&own)[2 * B],
+                                              const uint32_t (&up)[2 * B], uint32_t A,
+                                              uint32_t Bc, uint32_t* dst,
+                                              std::integer_sequence<uint32_t, Q...>) {
+    ((dst[Q * kQ1Pad] = weight_word<B, L, Q>(own, up, A, Bc)), ...);
+}
+
+/* One quarter's eight K words for this thread's first NI row slots (tr + 4 i) and eight columns,
+ * into the block's exact int32 sums. */
+template <int NI, int RI, int KU>
+__device__ __forceinline__ void expert1w128_quarter(const uint32_t (&sA)[4 * RI][kQ1Pad],
+                                                    const uint32_t (&sB)[kTiledCols][kQ1Pad],
+                                                    int tr, int tc, int (&sub)[RI][8]) {
+#pragma unroll KU
+    for (int kc = 0; kc < 8; ++kc) {
+        uint32_t a[NI];
+#pragma unroll
+        for (int i = 0; i < NI; ++i) a[i] = sA[tr + 4 * i][kc];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t w = sB[16 * j + tc][kc];
+#pragma unroll
+            for (int i = 0; i < NI; ++i) sub[i][j] = dot4_ss(w, a[i], sub[i][j]);
+        }
+    }
+}
+
+template <uint32_t B, uint32_t L, int RI, int KU>
+__device__ __forceinline__ void expert1w128_body(const MoeP& P) {
+    constexpr int R = 4 * RI;                       /* rows a pass */
+    constexpr int WPT = R / 8;                      /* activation words a thread a quarter */
+    constexpr int TPR = 8 / WPT;                    /* staging threads a row */
+    constexpr int ZT = 64 / R;                      /* zeroing threads a row */
+    __shared__ uint32_t sA[R][kQ1Pad];              /* a pass's activation words of a quarter */
+    __shared__ uint32_t sB[kTiledCols][kQ1Pad];     /* eight decoded tiles of a quarter */
+    __shared__ int stk[R], sval[R];
+    const int tid = threadIdx.x;
+    const int tr = tid >> 4, tc = tid & 15;
+    const int dj = tid >> 3, dl = tid & 7;          /* the tile and segment this thread decodes */
+    const int ncol0 = (int)blockIdx.y * kTiledCols;
+    const int bx = (int)blockIdx.x;
+
+    const int nwe = P.n_expert * P.epar;
+    if (bx >= nwe) {
+        /* Rows off[n_expert] .. T - 1 of this workgroup's R: zero, as the tiled kernel does. */
+        const long i = (long)(bx - nwe) * R + tid / ZT;
+        const long hi = P.off[P.n_expert];
+        if (i < P.T && i >= hi && i >= P.off[0]) {
+            uint16_t* yr = P.y + i * P.y_ld;
+            for (int u = 0; u < kTiledCols / ZT; ++u) {
+                const int c = ncol0 + (tid % ZT) * (kTiledCols / ZT) + u;
+                if (c < P.N) yr[c] = 0;
+            }
+        }
+        return;
+    }
+    const int e = bx % P.n_expert, p0 = bx / P.n_expert;
+    const long lo = P.off[e], hi = P.off[e + 1];
+    if (lo + (long)p0 * R >= hi) return;
+
+    const Cls C = cls_at(P, e & ((1 << P.cshift) - 1));
+    const int idx = e >> P.cshift;
+    const uint8_t* W = C.wstr ? (const uint8_t*)C.w + (size_t)idx * (size_t)C.wstr
+                              : (const uint8_t*)C.w[idx];
+    const uint8_t* S = C.sstr ? (const uint8_t*)C.s + (size_t)idx * (size_t)C.sstr
+                              : (const uint8_t*)C.s[idx];
+    const int nkb = C.k / 128;
+    const int nst = nkb * 4;                        /* quarter steps */
+    const Form f{ kTrellisMad, B, 0, L, 0, kRowF32, 0 };
+    const uint32_t* ab = (const uint32_t*)(W + aux_off(f, C.n, C.k));
+    const uint32_t A = ab[0], Bc = ab[1];
+    const float* rs = (const float*)S;
+    const float* cf = (const float*)(S + cf_off(f, C.n, C.k));
+    constexpr uint32_t seg = 8u * B;
+    constexpr uint32_t ub = 256u * B;
+
+    auto tile_row = [&](int j) {
+        const int ncol = ncol0 + 16 * j;
+        if (ncol >= P.N) return -1;
+        const int pp = ncol / P.fy, j0 = ncol - pp * P.fy;
+        return j0 < C.fc ? pp * C.fc + j0 : -1;
+    };
+    const int dw = tile_row(dj);
+    const int drt = dw >= 0 ? dw / 16 : 0;
+    const int drp = drt % P.run_tiles == 0 ? drt + P.run_tiles - 1 : drt - 1;
+    /* This thread's decode segment, the unit's start for kb = 0 and segment 0. */
+    const uint8_t* wown = W + (size_t)drt * nkb * ub + (size_t)dl * seg;
+    const uint8_t* wup = W + (size_t)drp * nkb * ub + (size_t)dl * seg;
+
+    for (long base = lo + (long)p0 * R; base < hi; base += (long)P.epar * R) {
+        const int nr = (int)(hi - base < R ? hi - base : R);
+        if (tid < R) {
+            int ok = 0;
+            long t = 0;
+            if (tid < nr) {
+                const int32_t flat = P.sorted[base + tid];
+                if (flat >= 0) {
+                    t = P.a_sorted ? base + tid : (long)flat / P.top_k;
+                    ok = t < P.AR;
+                    if (!ok) t = 0;
+                }
+            }
+            sval[tid] = ok;
+            stk[tid] = (int)t;
+        }
+        __syncthreads();
+
+        bool on[RI];
+        int tko[RI];
+        bool any = false;
+#pragma unroll
+        for (int i = 0; i < RI; ++i) {
+            on[i] = sval[tr + 4 * i] != 0;
+            tko[i] = stk[tr + 4 * i];
+            any = any || on[i];
+        }
+        /* The staging thread's row and its WPT words of a quarter. */
+        const int sr = tid / TPR, sw = (tid % TPR) * WPT;
+        const bool son = sval[sr] != 0;
+        const int8_t* srow = P.a + (long)stk[sr] * P.a_ld + sw * 4;
+
+        float acc[RI][8];
+        int sub[RI][8];
+#pragma unroll
+        for (int i = 0; i < RI; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { acc[i][j] = 0.0f; sub[i][j] = 0; }
+
+        /* Step s = 4 kb + q. Its loads are issued a step ahead, into registers. */
+        uint32_t own[2 * B], up[2 * B], av[WPT];
+        auto load_st = [&](int s) {
+            const int kb = s >> 2, q = s & 3;
+#pragma unroll
+            for (int w = 0; w < WPT; ++w)
+                av[w] = son ? *(const uint32_t*)(srow + kb * 128 + (8 * q + w) * 4) : 0u;
+            if (dw >= 0) {
+                const size_t o = (size_t)kb * ub + (size_t)(8 * q) * seg;
+                const uint32_t* po = (const uint32_t*)(wown + o);
+                const uint32_t* pu = (const uint32_t*)(wup + o);
+#pragma unroll
+                for (uint32_t d = 0; d < 2 * B; ++d) { own[d] = po[d]; up[d] = pu[d]; }
+            }
+        };
+        load_st(0);
+        for (int s = 0; s < nst; ++s) {
+            const int kb = s >> 2, q = s & 3;
+#pragma unroll
+            for (int w = 0; w < WPT; ++w) sA[sr][sw + w] = av[w];
+            if (dw >= 0) {
+                unit_words_q1<B, L>(own, up, A, Bc, &sB[dj * 16][dl], Rows16{});
+            } else {
+#pragma unroll
+                for (int r = 0; r < 16; ++r) sB[dj * 16 + r][dl] = 0u;
+            }
+            __syncthreads();
+            if (s + 1 < nst) load_st(s + 1);
+
+            if (any) {
+                /* Only the pass's live row slots: rows tr + 4 i past nr are never stored. */
+                if constexpr (RI == 4) {
+                    if (nr <= 4)
+                        expert1w128_quarter<1, RI, KU>(sA, sB, tr, tc, sub);
+                    else if (nr <= 8)
+                        expert1w128_quarter<2, RI, KU>(sA, sB, tr, tc, sub);
+                    else
+                        expert1w128_quarter<4, RI, KU>(sA, sB, tr, tc, sub);
+                } else {
+                    if (nr <= 4)
+                        expert1w128_quarter<1, RI, KU>(sA, sB, tr, tc, sub);
+                    else
+                        expert1w128_quarter<RI, RI, KU>(sA, sB, tr, tc, sub);
+                }
+                if (q == 3) {
+                    /* The block's exact sums, folded once in the expert kernel's order. */
+                    const float f_kb = cf[kb];
+#pragma unroll
+                    for (int i = 0; i < RI; ++i) {
+                        if (on[i]) {
+                            const float sa = __fmul_rn(
+                                P.as[(long)tko[i] * P.as_ld + ((kb * 128) >> P.a_shift)], f_kb);
+#pragma unroll
+                            for (int j = 0; j < 8; ++j)
+                                acc[i][j] = __fadd_rn(acc[i][j], __fmul_rn((float)sub[i][j], sa));
+                        }
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) sub[i][j] = 0;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = ncol0 + 16 * j + tc;
+            if (col >= P.N) continue;
+            const int wr = tile_row(j);
+            const float r = wr >= 0 ? rs[wr + tc] : 0.0f;
+#pragma unroll
+            for (int i = 0; i < RI; ++i) {
+                const int rr = tr + 4 * i;
+                if (rr < nr)
+                    P.y[(base + rr) * P.y_ld + col] =
+                        on[i] && wr >= 0 ? gen_f2bf(__fmul_rn(acc[i][j], r)) : (uint16_t)0;
+            }
+        }
+        __syncthreads();   /* stk / sval are rewritten by the next pass */
+    }
+}
+
+template <uint32_t B, uint32_t L>
+__global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2, 2)))
+void moe_iqr_expert1w128_kernel(MoeP P) { expert1w128_body<B, L, 4, 1>(P); }
+
+template <uint32_t B, uint32_t L>
+__global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1, 1)))
+void moe_iqr_expert1w128w1_kernel(MoeP P) { expert1w128_body<B, L, 4, 4>(P); }
+
+template <uint32_t B, uint32_t L>
+__global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2, 2)))
+void moe_iqr_expert1w128r8_kernel(MoeP P) { expert1w128_body<B, L, 2, 4>(P); }
+
 int launch(const RadArgs* a, RadStream stream, int ncls) {
     const RadTensor* Aq = gen_opt(a, 0);
     const RadTensor* As = gen_opt(a, 1);
@@ -1265,9 +1531,15 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
     const bool grouped = T >= n_expert;
     const bool tiled = grouped && moe_tiled_on();
     const bool expert = tiled && moe_expert_on();
-    const bool expert1w = expert && moe_expert_1w_on();
+    const int q1v = expert ? moe_expert_1w128() : 0;
+    const bool expert1w128 = q1v != 0;
+    const long long q1rows = q1v == 3 ? 8 : 16;
+    const bool expert1w = expert && !expert1w128 && moe_expert_1w_on();
     const long long tiles = N / 16;
-    const dim3 grid = expert1w
+    const dim3 grid = expert1w128
+        ? dim3((unsigned)(n_expert * P.epar + (T + q1rows - 1) / q1rows),
+               (unsigned)((N + kTiledCols - 1) / kTiledCols))
+        : expert1w
         ? dim3((unsigned)(n_expert * P.epar + (T + kW1Rows - 1) / kW1Rows),
                (unsigned)((N + kW1Cols - 1) / kW1Cols))
         : expert
@@ -1279,11 +1551,14 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
         ? dim3((unsigned)((T + kGBlock - 1) / kGBlock), (unsigned)tiles)
         : dim3((unsigned)T, (unsigned)((tiles + kGroups - 1) / kGroups));
     if (grid.y > 65535) return GEN_NO(RAD_E_SHAPE);
-    const dim3 block(expert1w ? 64 : kGroups * 32);
+    const dim3 block(expert1w || expert1w128 ? 64 : kGroups * 32);
     hipStream_t st = (hipStream_t)stream;
 #define GEN_MOEIQR_CASE(b_, l_)                                                                    \
     else if (fm.bits == b_ && fm.L == l_) {                                                       \
-        if (expert1w) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w_kernel<b_, l_>), grid, block, st, P); \
+        if (q1v == 1) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128_kernel<b_, l_>), grid, block, st, P); \
+        else if (q1v == 2) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128w1_kernel<b_, l_>), grid, block, st, P); \
+        else if (q1v == 3) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128r8_kernel<b_, l_>), grid, block, st, P); \
+        else if (expert1w) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w_kernel<b_, l_>), grid, block, st, P); \
         else if (expert) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_kernel<b_, l_>), grid, block, st, P); \
         else if (tiled) GEN_KLAUNCH(GEN_KNAME(moe_iqr_tiled_kernel<b_, l_>), grid, block, st, P); \
         else if (grouped) GEN_KLAUNCH(GEN_KNAME(moe_iqr_grouped_kernel<b_, l_>), grid, block, st, P); \
