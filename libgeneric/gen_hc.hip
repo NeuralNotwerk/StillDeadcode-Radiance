@@ -59,12 +59,14 @@
 #include "rad_gpu_hc_fp8.h"
 #include "rad_host_common.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <vector>
 #include <optional>
 
 namespace {
@@ -993,11 +995,229 @@ __global__ __launch_bounds__(kSplitThr) void hc_gate_kernel(ReadP P) {
 int64_t align256(int64_t v) { return (v + 255) & ~(int64_t)255; }
 
 /* Scratch at M rows: N, then d, then (up to kSmallM rows) the gates. */
+/* ------------------------------------------------------------------ hc_read past kSmallM, int8 up */
+
+/* RADIANCE_HC_UP_I8=1: off by default. A prefill read on the fp16 tiled path (E4M3 mixing,
+ * RADIANCE_HC_FP16_TILED=1, lowrank a multiple of 128) takes its up product as an int8 GEMM:
+ * G = bf16(sigmoid(W_up @ d)) by sdot4 (hc_up_i8_gemm_kernel, v20_gemm_i8a8's tiled kernel), then
+ * the mean from G (hc_mix_kernel PRE), in place of hc_mix_h16_kernel. W_up is re-encoded once a
+ * tensor to int8 at absmax / 127 with a bf16 scale a group of 128; d to int8 with an f32 scale a
+ * group of 128. A numeric change (GlitchRaccoon: the up product first, the sigmoid damps its error),
+ * gated on greedy text and logprobs. A read whose W_up cannot be encoded takes hc_mix_h16_kernel;
+ * stderr counts both at exit.
+ * shortcut: an environment gate and a lazy device copy until measured; the int8 weights belong in
+ * the container. */
+bool hc_up_i8_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_HC_UP_I8");
+        return v && !std::strcmp(v, "1");
+    }();
+    return on;
+}
+
+constexpr int kI8Grp = 128;
+constexpr int kI8TM = 64;
+constexpr int kI8TN = 64;
+constexpr int kI8Pad = 17;   /* 16 dwords (64 B) + 1 dword bank pad */
+
+/* One row a block: int8 at absmax / 127 a group of 128, the scale rounded to bf16 first so the
+ * codes are taken against the scale the GEMM reads. */
+__device__ __forceinline__ float hc_i8_absmax(float* red, int t, float v) {
+    red[t] = fabsf(v);
+    __syncthreads();
+    for (int h = kI8Grp / 2; h > 0; h >>= 1) {
+        if (t < h) red[t] = fmaxf(red[t], red[t + h]);
+        __syncthreads();
+    }
+    const float a = red[0];
+    __syncthreads();
+    return a;
+}
+
+__device__ __forceinline__ int8_t hc_i8_code(float v, float s) {
+    return (int8_t)(s > 0.0f ? fmaxf(-127.0f, fminf(127.0f, rintf(__fdiv_rn(v, s)))) : 0.0f);
+}
+
+__global__ __launch_bounds__(kI8Grp) void hc_up_i8_pack_kernel(const uint8_t* __restrict__ up,
+                                                               long rb, int lr, int G,
+                                                               int8_t* __restrict__ q,
+                                                               uint16_t* __restrict__ s) {
+    __shared__ float red[kI8Grp];
+    const int t = threadIdx.x;
+    const long r = blockIdx.x;
+    const uint8_t* row = up + r * rb;
+    const float* sc = (const float*)(row + lr);
+    for (int g = 0; g < lr / kI8Grp; ++g) {
+        const int k = g * kI8Grp + t;
+        const float v = __fmul_rn(gen_e4m3_to_f32(row[k]), sc[k / G]);
+        const uint16_t sb = gen_f2bf(__fdiv_rn(hc_i8_absmax(red, t, v), 127.0f));
+        q[r * lr + k] = hc_i8_code(v, gen_bf2f(sb));
+        if (t == 0) s[r * (lr / kI8Grp) + g] = sb;
+    }
+}
+
+__global__ __launch_bounds__(kI8Grp) void hc_d_i8_kernel(const float* __restrict__ d, int lr,
+                                                         int8_t* __restrict__ q,
+                                                         float* __restrict__ s) {
+    __shared__ float red[kI8Grp];
+    const int t = threadIdx.x;
+    const long m = blockIdx.x;
+    for (int g = 0; g < lr / kI8Grp; ++g) {
+        const int k = g * kI8Grp + t;
+        const float v = d[m * lr + k];
+        const float sf = __fdiv_rn(hc_i8_absmax(red, t, v), 127.0f);
+        q[m * lr + k] = hc_i8_code(v, sf);
+        if (t == 0) s[m * (lr / kI8Grp) + g] = sf;
+    }
+}
+
+/* G[m, row] = bf16(sigmoid(sum_g sub_g * as[m, g] * bs[row, g])): v20_gemm_i8a8's tiled kernel at
+ * TM = 64 (16 x 16 threads, 4 x 4 outputs each), KC = 64 a half group, aligned 16-byte loads. */
+__global__ __launch_bounds__(256) void hc_up_i8_gemm_kernel(const int8_t* __restrict__ A,
+                                                            const float* __restrict__ AS,
+                                                            const int8_t* __restrict__ B,
+                                                            const uint16_t* __restrict__ BS,
+                                                            uint16_t* __restrict__ G, int M,
+                                                            int N, int lr) {
+    constexpr int MI = kI8TM / 16;
+    __shared__ uint32_t sA[kI8TM][kI8Pad];
+    __shared__ uint32_t sB[kI8TN][kI8Pad];
+    const int tid = threadIdx.x, tr = tid >> 4, tc = tid & 15;
+    const int m0 = (int)blockIdx.y * kI8TM, n0 = (int)blockIdx.x * kI8TN;
+    const int st_row = tid >> 2, st_stp = tid & 3;
+    const int ng = lr / kI8Grp;
+    float acc[MI][4];
+    int32_t sub[MI][4];
+#pragma unroll
+    for (int i = 0; i < MI; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; sub[i][j] = 0; }
+
+    for (int g = 0; g < ng; ++g) {
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            const long kb = (long)g * kI8Grp + half * 64 + st_stp * 16;
+            const int am = m0 + st_row;
+            const uint4 av = am < M ? *(const uint4*)(A + (long)am * lr + kb) : make_uint4(0, 0, 0, 0);
+            sA[st_row][st_stp * 4 + 0] = av.x; sA[st_row][st_stp * 4 + 1] = av.y;
+            sA[st_row][st_stp * 4 + 2] = av.z; sA[st_row][st_stp * 4 + 3] = av.w;
+            const int bn = n0 + st_row;   /* N is a multiple of kI8TN */
+            const uint4 bv = *(const uint4*)(B + (long)bn * lr + kb);
+            sB[st_row][st_stp * 4 + 0] = bv.x; sB[st_row][st_stp * 4 + 1] = bv.y;
+            sB[st_row][st_stp * 4 + 2] = bv.z; sB[st_row][st_stp * 4 + 3] = bv.w;
+            __syncthreads();
+#pragma unroll 1
+            for (int kc = 0; kc < 16; ++kc) {
+                uint32_t af[MI], bf[4];
+#pragma unroll
+                for (int i = 0; i < MI; ++i) af[i] = sA[tr + i * 16][kc];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) bf[j] = sB[tc + j * 16][kc];
+#pragma unroll
+                for (int i = 0; i < MI; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        sub[i][j] = __builtin_amdgcn_sdot4((int)af[i], (int)bf[j], sub[i][j], false);
+            }
+            __syncthreads();
+        }
+        float sa[MI], sb[4];
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+            const int m = m0 + tr + i * 16;
+            sa[i] = m < M ? AS[(long)m * ng + g] : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sb[j] = gen_bf2f(BS[(long)(n0 + tc + j * 16) * ng + g]);
+#pragma unroll
+        for (int i = 0; i < MI; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[i][j] = __fadd_rn(acc[i][j], __fmul_rn(__fmul_rn((float)sub[i][j], sa[i]), sb[j]));
+                sub[i][j] = 0;
+            }
+    }
+#pragma unroll
+    for (int i = 0; i < MI; ++i) {
+        const int m = m0 + tr + i * 16;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            G[(long)m * N + n0 + tc + j * 16] = gen_f2bf(hc_sigmoid(acc[i][j]));
+    }
+}
+
+struct UpI8 {
+    const void* key = nullptr;
+    int8_t* q = nullptr;
+    uint16_t* s = nullptr;
+};
+std::mutex g_up_i8_mu;
+std::vector<UpI8> g_up_i8;
+std::atomic<long long> g_up_i8_reads{0}, g_up_i8_fallback{0};
+
+struct UpI8AtExit {
+    ~UpI8AtExit() {
+        const long long r = g_up_i8_reads.load(), f = g_up_i8_fallback.load();
+        if (r || f)
+            std::fprintf(stderr, "[hc_read up_i8] %lld prefill reads took the int8 up product, "
+                                 "%lld fell back (%zu W_up tensors encoded)\n",
+                         r, f, g_up_i8.size());
+    }
+};
+UpI8AtExit g_up_i8_at_exit;
+
+/* The int8 copy of one W_up tensor, encoded on first use; false (the caller takes
+ * hc_mix_h16_kernel) when the device has no room or the encode fails. */
+bool up_i8_get(const void* up, long rb, long long hn, int lr, int G, UpI8* out) {
+    std::lock_guard<std::mutex> lk(g_up_i8_mu);
+    for (const UpI8& u : g_up_i8)
+        if (u.key == up) { *out = u; return true; }
+    static bool told = false;
+    auto why = [](const char* w, int e) {
+        if (!told) std::fprintf(stderr, "[hc_read up_i8] falling back: %s (hip %d)\n", w, e);
+        told = true;
+        return false;
+    };
+    UpI8 u;
+    u.key = up;
+    const hipError_t me = hipMalloc((void**)&u.q, (size_t)(hn * lr));
+    if (me != hipSuccess) { (void)hipGetLastError(); return why("hipMalloc", (int)me); }
+    if (hipMalloc((void**)&u.s, (size_t)(hn * (lr / kI8Grp) * 2)) != hipSuccess) {
+        (void)hipGetLastError();
+        (void)hipFree(u.q);
+        return false;
+    }
+    /* Encoded once on a private stream and waited for, so no recorded pass replays it; the read's
+     * stream orders after W_up's upload already. */
+    hipStream_t es = nullptr;
+    const hipError_t se = hipStreamCreateWithFlags(&es, hipStreamNonBlocking);
+    if (se != hipSuccess) { (void)hipGetLastError(); return why("hipStreamCreate", (int)se); }
+    GEN_KLAUNCH(GEN_KNAME(hc_up_i8_pack_kernel), dim3((unsigned)hn), dim3(kI8Grp), es,
+                (const uint8_t*)up, rb, lr, G, u.q, u.s);
+    const hipError_t ke = hipStreamSynchronize(es);
+    (void)hipStreamDestroy(es);
+    if (ke != hipSuccess) { (void)hipGetLastError(); return why("encode", (int)ke); }
+    if (g_up_i8.empty()) {
+        int dev = -1;
+        (void)hipGetDevice(&dev);
+        std::fprintf(stderr, "[hc_read up_i8] device %d: first W_up encoded to int8 (%lld rows x %d)\n",
+                     dev, hn, lr);
+    }
+    g_up_i8.push_back(u);
+    *out = u;
+    return true;
+}
+
 int64_t read_scratch(long long M, long long hn, long long lr) {
     const long long Ms = M < kSmallM ? M : kSmallM;
     const long long ks = hc_down_splitk();
-    return align256(M * hn * 2) + align256(M * lr * 4) + align256(Ms * hn * 2) +
-           (ks > 1 && M > kSmallM ? ks * M * lr * 4 : 0);
+    /* RADIANCE_HC_UP_I8: G holds every row, then d's int8 codes and scales. */
+    const bool i8 = hc_up_i8_on() && M > kSmallM && lr % kI8Grp == 0;
+    const long long Mg = i8 ? M : Ms;
+    return align256(M * hn * 2) + align256(M * lr * 4) + align256(Mg * hn * 2) +
+           (ks > 1 && M > kSmallM ? ks * M * lr * 4 : 0) +
+           (i8 ? align256(M * lr) + align256(M * (lr / kI8Grp) * 4) : 0);
 }
 
 bool contig_rows(const RadTensor* t) { return t && t->data && gen_contig(t); }
@@ -1225,8 +1445,9 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
     {
         const long long Ms = M < kSmallM ? M : kSmallM;
         P.ks = hc_down_splitk();
+        const long long Mg = hc_up_i8_on() && M > kSmallM && lr % kI8Grp == 0 ? M : Ms;
         P.dpart = P.ks > 1 && M > kSmallM
-                      ? (float*)((char*)a->scratch + needN + needD + align256(Ms * hn * 2))
+                      ? (float*)((char*)a->scratch + needN + needD + align256(Mg * hn * 2))
                       : nullptr;
         if (P.dpart && hn % (P.ks * rad_gpu_hc8::kDownGroup)) { P.ks = 1; P.dpart = nullptr; }
         if (!P.dpart) P.ks = 1;
@@ -1282,7 +1503,27 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
                         dim3(kHtThr), st, P);
         }
         if (tm) tm->mark(2);
-        if (hc_mix64_on())
+        UpI8 w8;
+        const bool i8 = hc_up_i8_on() && lr % kI8Grp == 0 &&
+                        up_i8_get(P.up, P.up_rb, hn, (int)lr, P.up_g, &w8);
+        if (hc_up_i8_on()) (i8 ? g_up_i8_reads : g_up_i8_fallback).fetch_add(1);
+        if (i8) {
+            /* Past G (every row) and down's split-K partials, as read_scratch lays them out. */
+            const long long ks0 = hc_down_splitk();
+            char* p8 = (char*)a->scratch + needN + needD + align256(M * hn * 2) +
+                       (ks0 > 1 ? ks0 * M * lr * 4 : 0);
+            int8_t* dq = (int8_t*)p8;
+            float* ds = (float*)(p8 + align256(M * lr));
+            GEN_KLAUNCH(GEN_KNAME(hc_d_i8_kernel), dim3((unsigned)M), dim3(kI8Grp), st,
+                        (const float*)P.d, (int)lr, dq, ds);
+            GEN_KLAUNCH(GEN_KNAME(hc_up_i8_gemm_kernel),
+                        dim3((unsigned)(hn / kI8TN), (unsigned)((M + kI8TM - 1) / kI8TM)),
+                        dim3(256), st, (const int8_t*)dq, (const float*)ds,
+                        (const int8_t*)w8.q, (const uint16_t*)w8.s, P.G, (int)M, (int)hn,
+                        (int)lr);
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, true, kMixRows, kMaxLowrank>), gm,
+                        dim3(kMixThr), st, P);
+        } else if (hc_mix64_on())
             GEN_KLAUNCH(GEN_KNAME(hc_mix_h16_r64_kernel),
                         dim3((unsigned)(n / kHtMixCols),
                              (unsigned)((M + kHtMixRows64 - 1) / kHtMixRows64)),
