@@ -537,12 +537,26 @@ std::vector<int64_t> seeded_order(int64_t n, uint64_t seed) {
 /* The skew of skewed_counts: Zipf with this exponent over the ranks. */
 constexpr double kRouteSkew = 0.5;
 
+/* RADIANCE_KB_HOT_EXPERTS=N: a diagnostic, off by default. Only the N hottest ranks get rows (the
+ * rest weigh 0), to time an expert kernel's per-expert-run overhead apart from its per-row work. */
+int64_t hot_experts(int64_t n) {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RADIANCE_KB_HOT_EXPERTS");
+        return e ? (int64_t)std::atoll(e) : (int64_t)0;
+    }();
+    return v > 0 && v < n ? v : n;
+}
+
+double route_weight(int64_t r, int64_t n) {
+    return r < hot_experts(n) ? std::pow((double)(r + 1), -kRouteSkew) : 0.0;
+}
+
 /* Each expert's weight, rank r (from 1) getting r^-kRouteSkew, ranks in a seeded order. */
 std::vector<double> route_weights(int64_t n, uint64_t seed) {
     const std::vector<int64_t> order = seeded_order(n, seed);
     std::vector<double> w((size_t)n, 0.0);
     for (int64_t r = 0; r < n; ++r)
-        w[(size_t)order[(size_t)r]] = std::pow((double)(r + 1), -kRouteSkew);
+        w[(size_t)order[(size_t)r]] = route_weight(r, n);
     return w;
 }
 
@@ -573,14 +587,14 @@ std::vector<int64_t> skewed_counts(int64_t buckets, int64_t total, int64_t cap, 
     if (cap <= 0 || cap > total || cap * buckets < total) cap = total;
     const std::vector<int64_t> order = seeded_order(buckets, seed);
     double sum = 0;
-    for (int64_t r = 0; r < buckets; ++r) sum += std::pow((double)(r + 1), -kRouteSkew);
+    for (int64_t r = 0; r < buckets; ++r) sum += route_weight(r, buckets);
     /* Largest remainder, by rank: hottest first, ties to the hotter rank. */
     std::vector<int64_t> by_rank((size_t)buckets, 0);
     std::vector<std::pair<double, int64_t>> frac;
     frac.reserve((size_t)buckets);
     int64_t placed = 0;
     for (int64_t r = 0; r < buckets; ++r) {
-        const double x = (double)total * std::pow((double)(r + 1), -kRouteSkew) / sum;
+        const double x = (double)total * route_weight(r, buckets) / sum;
         by_rank[(size_t)r] = (int64_t)std::floor(x);
         placed += by_rank[(size_t)r];
         frac.push_back({ x - std::floor(x), r });
