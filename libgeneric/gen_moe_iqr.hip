@@ -937,6 +937,200 @@ __global__ __launch_bounds__(kGroups * 32, 2) void moe_iqr_expert_kernel(MoeP P)
     }
 }
 
+/* RADIANCE_MOE_EXPERT_1W=1 (with RADIANCE_MOE_IQR_EXPERT=1; off by default): moe_iqr_expert_kernel's
+ * work in one-wave workgroups, two column tiles (32 columns) and kW1Rows rows a pass. gfx906 has no
+ * back-off barrier, so the compiler puts s_waitcnt vmcnt(0) before every s_barrier, draining the
+ * next block's prefetch at the end of each 128-K block; a workgroup of one wave needs no s_barrier
+ * (its __syncthreads lower to LDS waits only), so block kb + 1's loads fly during block kb's dot.
+ * Same per-(row, block) int32 sums and fold order as the expert kernel: bit-identical.
+ * shortcut: an environment gate while it is measured against the expert kernel. */
+constexpr int kW1Rows = 32;
+constexpr int kW1Cols = 2 * 16;
+
+bool moe_expert_1w_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_MOE_EXPERT_1W");
+        return v && !std::strcmp(v, "1");
+    }();
+    return on;
+}
+
+/* One 128-K block for this thread's first RI row slots (tr + 4 i) and two columns (16 j + tc). */
+template <int RI>
+__device__ __forceinline__ void expert1w_pass_dot(const uint32_t (&sA)[kW1Rows][kTiledPad],
+                                                  const uint32_t (&sB)[kW1Cols][kTiledPad],
+                                                  int tr, int tc, const bool (&on)[8],
+                                                  const int (&tko)[8], const MoeP& P, int kb,
+                                                  float f_kb, float (&acc)[8][2]) {
+    int sub[RI][2];
+#pragma unroll
+    for (int i = 0; i < RI; ++i) { sub[i][0] = 0; sub[i][1] = 0; }
+#pragma unroll 4
+    for (int kc = 0; kc < 32; ++kc) {
+        uint32_t a[RI];
+#pragma unroll
+        for (int i = 0; i < RI; ++i) a[i] = sA[tr + 4 * i][kc];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t w = sB[16 * j + tc][kc];
+#pragma unroll
+            for (int i = 0; i < RI; ++i) sub[i][j] = dot4_ss(w, a[i], sub[i][j]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RI; ++i) {
+        if (!on[i]) continue;
+        const float sa = __fmul_rn(P.as[(long)tko[i] * P.as_ld + ((kb * 128) >> P.a_shift)], f_kb);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) acc[i][j] = __fadd_rn(acc[i][j], __fmul_rn((float)sub[i][j], sa));
+    }
+}
+
+template <uint32_t B, uint32_t L>
+__global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2, 2))) void moe_iqr_expert1w_kernel(MoeP P) {
+    __shared__ uint32_t sA[kW1Rows][kTiledPad];
+    __shared__ uint32_t sB[kW1Cols][kTiledPad];
+    __shared__ int stk[kW1Rows], sval[kW1Rows];
+    const int tid = threadIdx.x, lane = tid & 31, grp = tid >> 5;
+    const int tr = tid >> 4, tc = tid & 15;
+    const int ncol0 = (int)blockIdx.y * kW1Cols;
+    const int bx = (int)blockIdx.x;
+
+    const int nwe = P.n_expert * P.epar;
+    if (bx >= nwe) {
+        const long i = (long)(bx - nwe) * kW1Rows + (tid >> 1);
+        const long hi = P.off[P.n_expert];
+        if (i < P.T && i >= hi && i >= P.off[0]) {
+            uint16_t* yr = P.y + i * P.y_ld;
+            for (int u = 0; u < 16; ++u) {
+                const int c = ncol0 + (tid & 1) * 16 + u;
+                if (c < P.N) yr[c] = 0;
+            }
+        }
+        return;
+    }
+    const int e = bx % P.n_expert, p0 = bx / P.n_expert;
+    const long lo = P.off[e], hi = P.off[e + 1];
+    if (lo + (long)p0 * kW1Rows >= hi) return;
+
+    const Cls C = cls_at(P, e & ((1 << P.cshift) - 1));
+    const int idx = e >> P.cshift;
+    const uint8_t* W = C.wstr ? (const uint8_t*)C.w + (size_t)idx * (size_t)C.wstr
+                              : (const uint8_t*)C.w[idx];
+    const uint8_t* S = C.sstr ? (const uint8_t*)C.s + (size_t)idx * (size_t)C.sstr
+                              : (const uint8_t*)C.s[idx];
+    const int nkb = C.k / 128;
+    const Form f{ kTrellisMad, B, 0, L, 0, kRowF32, 0 };
+    const uint32_t* ab = (const uint32_t*)(W + aux_off(f, C.n, C.k));
+    const uint32_t A = ab[0], Bc = ab[1];
+    const float* rs = (const float*)S;
+    const float* cf = (const float*)(S + cf_off(f, C.n, C.k));
+    constexpr uint32_t seg = 8u * B;
+    constexpr uint32_t ub = 256u * B;
+
+    auto tile_row = [&](int j) {
+        const int ncol = ncol0 + 16 * j;
+        if (ncol >= P.N) return -1;
+        const int pp = ncol / P.fy, j0 = ncol - pp * P.fy;
+        return j0 < C.fc ? pp * C.fc + j0 : -1;
+    };
+    const int dw = tile_row(grp);
+    const int drt = dw >= 0 ? dw / 16 : 0;
+    const int drp = drt % P.run_tiles == 0 ? drt + P.run_tiles - 1 : drt - 1;
+
+    for (long base = lo + (long)p0 * kW1Rows; base < hi; base += (long)P.epar * kW1Rows) {
+        const int nr = (int)(hi - base < kW1Rows ? hi - base : kW1Rows);
+        if (tid < kW1Rows) {
+            int ok = 0;
+            long t = 0;
+            if (tid < nr) {
+                const int32_t flat = P.sorted[base + tid];
+                if (flat >= 0) {
+                    t = P.a_sorted ? base + tid : (long)flat / P.top_k;
+                    ok = t < P.AR;
+                    if (!ok) t = 0;
+                }
+            }
+            sval[tid] = ok;
+            stk[tid] = (int)t;
+        }
+        __syncthreads();
+
+        bool on[8];
+        int tko[8];
+        bool any = false;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            on[i] = sval[tr + 4 * i] != 0;
+            tko[i] = stk[tr + 4 * i];
+            any = any || on[i];
+        }
+        const int sr = tid >> 1, sw = (tid & 1) * 16;
+        const bool son = sval[sr] != 0;
+        const int8_t* srow = P.a + (long)stk[sr] * P.a_ld;
+
+        float acc[8][2];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { acc[i][0] = 0.0f; acc[i][1] = 0.0f; }
+
+        uint32_t own[2 * B], up[2 * B], av[16];
+        auto load_kb = [&](int kb) {
+#pragma unroll
+            for (int w = 0; w < 16; ++w)
+                av[w] = son ? *(const uint32_t*)(srow + kb * 128 + (sw + w) * 4) : 0u;
+            if (dw >= 0) {
+                const uint32_t* po =
+                    (const uint32_t*)(W + ((size_t)drt * nkb + kb) * ub + lane * seg);
+                const uint32_t* pu =
+                    (const uint32_t*)(W + ((size_t)drp * nkb + kb) * ub + lane * seg);
+#pragma unroll
+                for (uint32_t d = 0; d < 2 * B; ++d) { own[d] = po[d]; up[d] = pu[d]; }
+            }
+        };
+        load_kb(0);
+        for (int kb = 0; kb < nkb; ++kb) {
+#pragma unroll
+            for (int w = 0; w < 16; ++w) sA[sr][sw + w] = av[w];
+            if (dw >= 0) {
+                unit_words_padded<B, L>(own, up, A, Bc, &sB[grp * 16][lane], Rows16{});
+            } else {
+#pragma unroll
+                for (int q = 0; q < 16; ++q) sB[grp * 16 + q][lane] = 0u;
+            }
+            __syncthreads();
+            if (kb + 1 < nkb) load_kb(kb + 1);
+
+            if (any) {
+                const float f_kb = cf[kb];
+                if (nr <= 4)
+                    expert1w_pass_dot<1>(sA, sB, tr, tc, on, tko, P, kb, f_kb, acc);
+                else if (nr <= 8)
+                    expert1w_pass_dot<2>(sA, sB, tr, tc, on, tko, P, kb, f_kb, acc);
+                else if (nr <= 16)
+                    expert1w_pass_dot<4>(sA, sB, tr, tc, on, tko, P, kb, f_kb, acc);
+                else
+                    expert1w_pass_dot<8>(sA, sB, tr, tc, on, tko, P, kb, f_kb, acc);
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int col = ncol0 + 16 * j + tc;
+            if (col >= P.N) continue;
+            const int wr = tile_row(j);
+            const float r = wr >= 0 ? rs[wr + tc] : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int rr = tr + 4 * i;
+                if (rr < nr)
+                    P.y[(base + rr) * P.y_ld + col] =
+                        on[i] && wr >= 0 ? gen_f2bf(__fmul_rn(acc[i][j], r)) : (uint16_t)0;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 int launch(const RadArgs* a, RadStream stream, int ncls) {
     const RadTensor* Aq = gen_opt(a, 0);
     const RadTensor* As = gen_opt(a, 1);
@@ -1071,8 +1265,12 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
     const bool grouped = T >= n_expert;
     const bool tiled = grouped && moe_tiled_on();
     const bool expert = tiled && moe_expert_on();
+    const bool expert1w = expert && moe_expert_1w_on();
     const long long tiles = N / 16;
-    const dim3 grid = expert
+    const dim3 grid = expert1w
+        ? dim3((unsigned)(n_expert * P.epar + (T + kW1Rows - 1) / kW1Rows),
+               (unsigned)((N + kW1Cols - 1) / kW1Cols))
+        : expert
         ? dim3((unsigned)(n_expert * P.epar + (T + kERows - 1) / kERows),
                (unsigned)((N + kTiledCols - 1) / kTiledCols))
         : tiled
@@ -1081,11 +1279,12 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
         ? dim3((unsigned)((T + kGBlock - 1) / kGBlock), (unsigned)tiles)
         : dim3((unsigned)T, (unsigned)((tiles + kGroups - 1) / kGroups));
     if (grid.y > 65535) return GEN_NO(RAD_E_SHAPE);
-    const dim3 block(kGroups * 32);
+    const dim3 block(expert1w ? 64 : kGroups * 32);
     hipStream_t st = (hipStream_t)stream;
 #define GEN_MOEIQR_CASE(b_, l_)                                                                    \
     else if (fm.bits == b_ && fm.L == l_) {                                                       \
-        if (expert) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_kernel<b_, l_>), grid, block, st, P);    \
+        if (expert1w) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w_kernel<b_, l_>), grid, block, st, P); \
+        else if (expert) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_kernel<b_, l_>), grid, block, st, P); \
         else if (tiled) GEN_KLAUNCH(GEN_KNAME(moe_iqr_tiled_kernel<b_, l_>), grid, block, st, P); \
         else if (grouped) GEN_KLAUNCH(GEN_KNAME(moe_iqr_grouped_kernel<b_, l_>), grid, block, st, P); \
         else GEN_KLAUNCH(GEN_KNAME(moe_iqr_kernel<b_, l_, 1>), grid, block, st, P);               \
