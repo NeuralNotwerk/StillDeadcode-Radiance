@@ -278,6 +278,8 @@ int64_t gen_rad_moe_scatter_scratch(const RadArgs* a);
 int gen_rad_moe_gather(const RadArgs* a, RadStream s);
 int gen_rad_qsa_score(const RadArgs* a, RadStream s);
 int gen_rad_moe_gemm_iqr(const RadArgs* a, RadStream s);
+int gen_rad_moe_gemm_w4a8i8(const RadArgs* a, RadStream s);
+int gen_rad_moe_gemm_w4a8i8_mod4(const RadArgs* a, RadStream s);
 int geniq_rad_layout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 int geniq_rad_relayout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 int geniq_rad_unrelayout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);

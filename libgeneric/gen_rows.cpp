@@ -74,6 +74,10 @@ static const RadConstraint cMoeGemmIqrGen[] = {
     C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 4096),
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
 };
+static const RadConstraint cMoeGemmW4Gen[] = {
+    C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 4096),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "w4a8i8h"), C_IN("a_group", "128 256"),
+};
 static const RadConstraint cKvLenTrim[] = { C_GE("trim", 0), C_LE("max_seqs", 64) };
 static const RadConstraint cDflashMarkov[] = {
     C_GE("steps", 1), C_DIV("rank", 32), C_LE("rank", 512),
@@ -1654,6 +1658,18 @@ ROW_DEV_NOTUNE("gen_moe_gemm_iqr", "moe_gemm_q", "moe",
     "i8 activation with an f32 scale per (row, a_group), each expert an IQR weight and its scales in libr4d's stored form, /fwht128 against had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
     GEN_PRIO_ONLY, cMoeGemmIqrGen, gen_rad_moe_gemm_iqr, nullptr,
     geniq_rad_layout_moe_iqr, geniq_rad_relayout_moe_iqr, nullptr, geniq_rad_unrelayout_moe_iqr),
+
+ROW_DEV_NOTUNE("gen_moe_gemm_w4a8i8", "moe_gemm_q", "moe",
+    "moe_gemm_q over four-bit experts (two's-complement int4, a bf16 scale per (row, 128 of K)) against the int8 activation: a workgroup an expert and 128 columns, its rows 64 a pass, each 128-K block unpacked to int8 once a pass and taken with v_dot4",
+    "N a multiple of 16, K a multiple of 128, group 128, a_group 128 or 256, at most 4096 experts, equal classes",
+    "i8 activation with an f32 scale per (row, a_group), int4 experts with bf16 scales per (row, 128 of K), /fwht128 against had_quant_act_i8g's activation; bf16 out, the block sums exact and folded in libref's order",
+    GEN_PRIO_ONLY, cMoeGemmW4Gen, gen_rad_moe_gemm_w4a8i8),
+
+ROW_DEV_NOTUNE("gen_moe_gemm_w4a8i8_mod4", "moe_gemm_q_mod4", "moe",
+    "gen_moe_gemm_w4a8i8 over four classes of experts by number mod 4",
+    "as gen_moe_gemm_w4a8i8, every class",
+    "as gen_moe_gemm_w4a8i8",
+    GEN_PRIO_ONLY, cMoeGemmW4Gen, gen_rad_moe_gemm_w4a8i8_mod4),
 
 ROW_DEV_NOTUNE("gen_moe_gemm_iqr_mod4", "moe_gemm_q_mod4", "moe",
     "gen_moe_gemm_iqr over four classes of experts by number mod 4 (a four-rank split): the same kernel, each run reading its class's table",

@@ -65,6 +65,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_moe_gather.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_qsa_score.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_moe_iqr.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_moe_w4.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_video.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_filter.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_image.hip
