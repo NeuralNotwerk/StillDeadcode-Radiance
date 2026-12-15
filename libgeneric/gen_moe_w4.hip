@@ -26,6 +26,7 @@
 #include "gen_common.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -223,10 +224,87 @@ __global__ __launch_bounds__(kThreads, 2) void moe_w4_expert_kernel(W4P P) {
     }
 }
 
+
+/* Decode-shaped calls (fewer sorted rows than experts): a workgroup a sorted row and kGvCols output
+ * columns, kGvSplit threads a column each taking whole 128-K blocks (block kb by thread kb %
+ * kGvSplit), the nibbles read where they are stored and each block's int32 dot folded
+ * ((float)sub * a_scale) * w_scale as in the prefill kernel; the kGvSplit partials are added in
+ * thread order, so the sum is libref's to f32 rounding, not bit for bit. A row no expert owns, a
+ * dropped slot or a row past AR is zeroed. */
+constexpr int kGvCols = 32;
+constexpr int kGvSplit = 8;
+
+__global__ __launch_bounds__(kGvCols * kGvSplit) void moe_w4_gemv_kernel(W4P P) {
+    __shared__ float red[kGvCols][kGvSplit + 1];
+    const long i = blockIdx.x;
+    const int tid = threadIdx.x, c = tid / kGvSplit, part = tid % kGvSplit;
+    const int col = (int)blockIdx.y * kGvCols + c;
+    const int32_t row_lo = P.off[0], row_hi = P.off[P.n_expert];
+    if (i < row_lo) return;
+    bool live = false;
+    int e = 0;
+    long t = 0;
+    if (i < row_hi) {
+        const int32_t flat = P.sorted[i];
+        if (flat >= 0) {
+            int lo = 0, hi = P.n_expert;
+            while (lo + 1 < hi) { const int mid = (lo + hi) >> 1; if (P.off[mid] <= i) lo = mid; else hi = mid; }
+            e = lo;
+            t = P.a_sorted ? i : (long)flat / P.top_k;
+            live = t < P.AR;
+        }
+    }
+    float acc = 0.0f;
+    if (live && col < P.N) {
+        const W4Tab& Tb = tab_at(P, e % P.ncls);
+        const int idx = e / P.ncls;
+        const uint8_t* W = Tb.wstr ? (const uint8_t*)Tb.w + (size_t)idx * (size_t)Tb.wstr
+                                   : (const uint8_t*)Tb.w[idx];
+        const uint16_t* S = Tb.sstr ? (const uint16_t*)((const uint8_t*)Tb.s + (size_t)idx * (size_t)Tb.sstr)
+                                    : (const uint16_t*)Tb.s[idx];
+        const uint8_t* wrow = W + (size_t)col * (size_t)(Tb.w_ld / 2);
+        const int8_t* arow = P.a + t * P.a_ld;
+        const int nkb = P.K / 128;
+        for (int kb = part; kb < nkb; kb += kGvSplit) {
+            const uint4* wp = (const uint4*)(wrow + kb * 64);
+            const uint4* ap = (const uint4*)(arow + kb * 128);
+            int sub = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint4 wv = wp[q];
+                const uint32_t wu[4] = { wv.x, wv.y, wv.z, wv.w };
+                const uint4 a0 = ap[2 * q], a1 = ap[2 * q + 1];
+                const uint32_t au[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w };
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    sub = dot4_ss(nib4_to_i8x4(wu[u] & 0xFFFFu), au[2 * u], sub);
+                    sub = dot4_ss(nib4_to_i8x4(wu[u] >> 16), au[2 * u + 1], sub);
+                }
+            }
+            const float sa = P.as[t * P.as_ld + ((kb * 128) >> P.a_shift)];
+            const float sw = bf16_to_f32(S[(size_t)col * (size_t)Tb.s_ld + kb]);
+            acc = __fadd_rn(acc, __fmul_rn(__fmul_rn((float)sub, sa), sw));
+        }
+    }
+    red[c][part] = acc;
+    __syncthreads();
+    if (part == 0 && col < P.N && i < P.T) {
+        float sum = 0.0f;
+        for (int q = 0; q < kGvSplit; ++q) sum = __fadd_rn(sum, red[c][q]);
+        P.y[i * P.y_ld + col] = live ? gen_f2bf(sum) : (uint16_t)0;
+    }
+}
+
 /* One class's table: entries at least `cnt` x N x K (nibbles) / N x K/128 (bf16 scales). */
 int tab_of(const RadTensor* w, const RadTensor* s, long long cnt, long long N, long long K, W4Tab* out) {
     if (!w || !s || !w->data || !s->data || w->rank != 3 || s->rank != 3) return GEN_NO(RAD_E_SHAPE);
-    if (w->dtype != RAD_I4 || s->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
+    if (w->dtype != RAD_I4 || s->dtype != RAD_BF16) {
+        static bool said = false;
+        if (!said) { said = true; fprintf(stderr, "gen_moe_w4: weight dtype 0x%x (want I4 0x%x), scale dtype 0x%x (want BF16 0x%x), w rank %d stride %lld,%lld,%lld\n",
+                                          (unsigned)w->dtype, (unsigned)RAD_I4, (unsigned)s->dtype, (unsigned)RAD_BF16, (int)w->rank,
+                                          (long long)w->stride[0], (long long)w->stride[1], (long long)w->stride[2]); }
+        return GEN_NO(RAD_E_DTYPE);
+    }
     if (w->shape[0] < cnt || w->shape[1] < N || w->shape[2] < K || s->shape[0] < cnt ||
         s->shape[1] < N || s->shape[2] < K / 128)
         return GEN_NO(RAD_E_SHAPE);
@@ -256,8 +334,12 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
         !off->data || !Y->data)
         return GEN_NO(RAD_E_INVAL);
     if (Aq->dtype != RAD_I8 || As->dtype != RAD_F32 || Y->dtype != RAD_BF16 ||
-        sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
+        sorted->dtype != RAD_I32 || off->dtype != RAD_I32) {
+        static bool said = false;
+        if (!said) { said = true; fprintf(stderr, "gen_moe_w4: a 0x%x as 0x%x y 0x%x sorted 0x%x off 0x%x\n", (unsigned)Aq->dtype,
+                                          (unsigned)As->dtype, (unsigned)Y->dtype, (unsigned)sorted->dtype, (unsigned)off->dtype); }
         return GEN_NO(RAD_E_DTYPE);
+    }
     if (!gen_contig(sorted) || !gen_contig(off)) return GEN_NO(RAD_E_STRIDE);
     const char* dt = gen_gets(a, "dtype");
     if (!dt || std::strcmp(dt, "w4a8i8h")) return GEN_NO(RAD_E_DTYPE);
@@ -307,9 +389,15 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
     P.a_sorted = a_sorted ? 1 : 0;
     P.a_shift = a_group == 256 ? 8 : 7;
 
+    hipStream_t st = (hipStream_t)stream;
+    if (T < n_expert) {
+        const dim3 gg((unsigned)T, (unsigned)((N + kGvCols - 1) / kGvCols));
+        if (gg.y > 65535) return GEN_NO(RAD_E_SHAPE);
+        GEN_KLAUNCH(GEN_KNAME(moe_w4_gemv_kernel), gg, dim3(kGvCols * kGvSplit), st, P);
+        return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
+    }
     const dim3 grid((unsigned)(n_expert + (T + kRows - 1) / kRows), (unsigned)((N + kCols - 1) / kCols));
     if (grid.y > 65535) return GEN_NO(RAD_E_SHAPE);
-    hipStream_t st = (hipStream_t)stream;
     GEN_KLAUNCH(GEN_KNAME(moe_w4_expert_kernel), grid, dim3(kThreads), st, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
 }
