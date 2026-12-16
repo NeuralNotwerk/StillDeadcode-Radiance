@@ -421,28 +421,43 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES(2) void iqr_tiled_kernel
     const uint32_t rt         = rt0 + wave;
     const bool tile_live      = (rt * 16u < N);
 
-    for (uint32_t kb = 0; kb < nkb; ++kb) {
-        /* 1. Stage TM x 128 activation block into sA (coalesced 32-lane dword loads). */
+    /* Block kb + 1's activation and weight words are loaded into registers before block kb's dot
+     * products, so their latency hides behind the compute: gfx906 drains every outstanding load
+     * at each s_barrier, and with the loads issued just ahead of the barrier that drain was a
+     * full memory round trip a block. Same values in the same order: bit-identical. */
+    constexpr uint32_t AR = TM / 8u;
+    uint32_t av[AR];
+    typename D::Raw cur;
+    auto load_kb = [&](uint32_t kb) {
 #pragma unroll
-        for (uint32_t r = a_row_base; r < TM; r += 8u) {
-            const uint32_t am = m0 + r;
-            sA[r][a_col_dw] = (am < M)
+        for (uint32_t i = 0; i < AR; ++i) {
+            const uint32_t am = m0 + a_row_base + 8u * i;
+            av[i] = (am < M)
                 ? ldg_u32((const uint32_t*)(A + (size_t)am * a_ld + (size_t)kb * kBlock + 4u * a_col_dw))
                 : 0u;
         }
+        if (tile_live) {
+            if (half == 0u) cur = D::template fetch_soa<false, false>(W, nkb, rt, kb, sub);
+            else            cur = D::template fetch_soa<false, true>(W, nkb, rt, kb, sub);
+        }
+    };
+    (void)run_tiles;
+    (void)lane;
+    load_kb(0u);
+
+    for (uint32_t kb = 0; kb < nkb; ++kb) {
+        /* 1. Stage TM x 128 activation block into sA (coalesced 32-lane dword loads). */
+#pragma unroll
+        for (uint32_t i = 0; i < AR; ++i) sA[a_row_base + 8u * i][a_col_dw] = av[i];
 
         /* 2. Decode 4 consecutive tiles of 16 x 128 MAD trellis weights into sB via zero-LDS
          *    coalesced 32-lane SOA loads (both halves of each wave hit L1 on the shared unit). */
-        (void)run_tiles;
-        (void)lane;
         if (tile_live) {
             if (half == 0u) {
-                const typename D::Raw cur = D::template fetch_soa<false, false>(W, nkb, rt, kb, sub);
 #pragma unroll
                 for (uint32_t q = 0; q < 8u; ++q)
                     sB[wave * 16u + (15u - q)][sub] = D::row_i8x4(cur, mA, mB, q);
             } else {
-                const typename D::Raw cur = D::template fetch_soa<false, true>(W, nkb, rt, kb, sub);
 #pragma unroll
                 for (uint32_t q = 8u; q < 16u; ++q)
                     sB[wave * 16u + (15u - q)][sub] = D::row_i8x4(cur, mA, mB, q);
@@ -453,6 +468,7 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES(2) void iqr_tiled_kernel
                 sB[wave * 16u + half * 8u + q][sub] = 0u;
         }
         __syncthreads();
+        if (kb + 1u < nkb) load_kb(kb + 1u);
 
         /* 3. Exact int32 sdot4 accumulation over 32 dwords (= 128 columns). */
 #pragma unroll 1
