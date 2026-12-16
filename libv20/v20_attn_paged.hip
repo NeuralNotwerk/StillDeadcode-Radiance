@@ -31,6 +31,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -692,6 +693,365 @@ __global__ __launch_bounds__(256) void attn_paged_kernel(const AttnArgs A) {
     }
 }
 
+/* ================================================================== QSA prefill: 8 query heads a row
+ *
+ * The gated sparse attention at prefill issues one row a query (q_len 1), each with its own
+ * selection. attn_paged_kernel gives each (row, head) a wave and walks the keys one at a time: per
+ * key a 64-lane wave_sum for the dot product and an online-softmax step, about 35 instructions for 8
+ * useful FMAs a lane, and the 8 heads of a KV head read the same K/V separately.
+ *
+ * Here one wave owns a (row, KV head) and all 8 query heads on it, 64 keys at a time:
+ *   - scores lane-per-key: each lane converts its key's K once and dots it with the 8 heads' Q,
+ *     which are uniform and come in through scalar loads (no cross-lane reduction a key);
+ *   - softmax per tile: one wave_max a head per 64 keys; the row sums stay per lane and are reduced
+ *     once at the end;
+ *   - P*V lane-per-dimension, as attn_paged_kernel lays dimensions out (d = lane * 4 + e), with the
+ *     tile's weights staged in LDS as [key][head] and read back as broadcasts.
+ * The epilogue is store_out_ghq_lane, unchanged. The key set, the scale and the epilogue are the
+ * per-head kernel's; the summation order is not, so the outputs agree within rounding, not to the
+ * bit. RADIANCE_V20_QSA_G8=0 restores attn_paged_kernel. */
+constexpr int kG8Heads   = 8;
+constexpr int kG8HD      = 256;
+constexpr int kG8MinRows = 64;      /* below this, too few waves: the per-head kernel */
+
+static inline int v20_qsa_g8_on(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RADIANCE_V20_QSA_G8"); on = !(e && !std::strcmp(e, "0")); }
+    return on;
+}
+/* RADIANCE_V20_QSA_G8_SPLIT=1|2|4 fixes the key split a (row, KV head); unset, it follows the
+ * rows (launch_qsa_g8). A tuning knob. */
+static inline int v20_qsa_g8_split(void) {
+    static int sp = -1;
+    if (sp < 0) {
+        const char* e = std::getenv("RADIANCE_V20_QSA_G8_SPLIT");
+        const int v = e ? std::atoi(e) : 0;
+        sp = (v == 1 || v == 2 || v == 4) ? v : 0;
+    }
+    return sp;
+}
+
+template <bool KV_I8, int S>
+__global__ __launch_bounds__(S * kWave) __attribute__((amdgpu_waves_per_eu(KV_I8 ? 2 : 3))) void attn_qsa_g8_kernel(const AttnArgs A) {
+    constexpr int HD = kG8HD, G = kG8Heads, E = HD / kWave;
+    static_assert(S == 1 || S == 2 || S == 4, "key splits a workgroup");
+    /* Per wave its tile's weights, [key][head]; after the loop, the merge's partner partials
+     * (S / 2 waves' acc at a time) in the same bytes. */
+    constexpr int kPBytes   = S * kWave * G * 4;
+    constexpr int kAccBytes = (S / 2) * G * HD * 4;
+    constexpr int kLdsBytes = kPBytes > kAccBytes ? kPBytes : kAccBytes;
+    __shared__ __attribute__((aligned(16))) unsigned char s_raw[kLdsBytes];
+    __shared__ float s_m[S][G], s_l[S][G];
+
+    const uint32_t lane = threadIdx.x & (kWave - 1);
+    const int wv = (int)(threadIdx.x / kWave);
+    float4 (*s_p)[G / 4] = (float4 (*)[G / 4])(s_raw + wv * kWave * G * 4);
+    const int row = (int)blockIdx.x;
+    const int kh  = (int)blockIdx.y;
+    const int h0  = kh * G;
+
+    const int ctx  = ldg_i32(A.su + row);
+    const int jcap = A.max_blocks * A.block_size;
+    const int n    = ctx < jcap ? ctx : jcap;
+
+    if (n <= 0) {
+        if (wv != 0) return;
+        for (int h = 0; h < G; ++h) {
+            const size_t row_id = (size_t)row * (size_t)A.q_heads + (size_t)(h0 + h);
+            store_out_zero_ghq<HD>(A.out + (size_t)row * (size_t)A.o_rs + (size_t)(h0 + h) * (size_t)A.o_hs,
+                                   A.q8 + row_id * (size_t)A.q8_ld, A.q8_scale + row_id * (size_t)A.s_ld,
+                                   lane);
+        }
+        return;
+    }
+
+    const uint16_t* __restrict__ qrow = A.q + (size_t)row * (size_t)A.q_rs + (size_t)h0 * (size_t)A.q_hs;
+    const int32_t* __restrict__ bt_row = A.bt + (size_t)row * (size_t)A.bt_rs;
+    const float kds = (!KV_I8 && A.kds) ? ldg_f32(A.kds + (size_t)row * (size_t)A.kv_heads + (size_t)kh) : 1.0f;
+    const float vds = (!KV_I8 && A.vds) ? ldg_f32(A.vds + (size_t)row * (size_t)A.kv_heads + (size_t)kh) : 1.0f;
+    const float qk_scale = A.scale;
+
+    /* For the int8 cache a key's code is read unsigned (byte ^ 0x80) and the 128 taken back out
+     * once: q . (u - 128) = q . u - 128 * sum(q). */
+    float qsum[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) qsum[h] = 0.0f;
+    if constexpr (KV_I8) {
+        /* Lane-per-dimension partial sums, then one reduction a head (once a row). */
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const uint16_t* qp = qrow + (size_t)h * (size_t)A.q_hs;
+            float s = 0.0f;
+#pragma unroll
+            for (int e = 0; e < E; ++e) s += bf16_to_f32(ldg_u16_at(qp, lane * 4u + (uint32_t)e));
+            qsum[h] = wave_sum(s);
+        }
+    }
+
+    float acc[G][E];
+    float m[G], lsum[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        m[h] = -INFINITY;
+        lsum[h] = 0.0f;
+#pragma unroll
+        for (int e = 0; e < E; ++e) acc[h][e] = 0.0f;
+    }
+
+    const size_t head_off = (size_t)kh * (size_t)A.kv_sh;
+
+    /* The wave's tiles: every S-th, from its own. No workgroup barrier in the loop (the waves can
+     * run a tile apart); each wave's weights are its own LDS. */
+    for (int t0 = wv * kWave; t0 < n; t0 += S * kWave) {
+        /* ---- this lane's key: its slot, or the tile's first live key's when not a live key */
+        const int j = t0 + (int)lane;
+        int blk = -1;
+        if (j < n) blk = ldg_i32(bt_row + (size_t)(j / A.block_size) * (size_t)A.bt_cs);
+        const bool live = blk >= 0;
+        const unsigned long long live_mask = __ballot(live);
+        if (live_mask == 0ull) continue;        /* uniform: the tile has no key to read */
+        size_t slot = live ? (size_t)blk * (size_t)A.kv_sb + head_off +
+                             (size_t)(j % A.block_size) * (size_t)A.kv_so
+                           : 0;
+        /* A dead lane reads the tile's first live key in its place: its p is 0, and a real key's
+         * K and V are finite where an unwritten slot need not be (0 * NaN). */
+        {
+            const int first = __builtin_ctzll(live_mask);
+            const size_t fs = ((size_t)(uint32_t)__builtin_amdgcn_readlane((int)(uint32_t)(slot >> 32), first) << 32) |
+                              (size_t)(uint32_t)__builtin_amdgcn_readlane((int)(uint32_t)slot, first);
+            if (!live) slot = fs;
+        }
+
+        /* ---- scores, lane-per-key */
+        float s[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) s[h] = 0.0f;
+        float km = kds, vm = vds;
+        if constexpr (KV_I8) {
+            const int8_t* __restrict__ kr = (const int8_t*)A.kv + slot;
+            const uint32_t sc_pk = ldg_u32((const uint32_t*)(kr + 2 * HD));
+            km = f16_to_f32((uint16_t)(sc_pk & 0xffffu));
+            vm = f16_to_f32((uint16_t)(sc_pk >> 16));
+            uint32_t n0 = ldg_u32((const uint32_t*)kr), n1 = ldg_u32((const uint32_t*)(kr + 4));
+#pragma unroll 1
+            for (int c = 0; c < HD / 8; ++c) {
+                const uint32_t w0 = n0 ^ 0x80808080u;
+                const uint32_t w1 = n1 ^ 0x80808080u;
+                if (c + 1 < HD / 8) {
+                    n0 = ldg_u32((const uint32_t*)(kr + (c + 1) * 8));
+                    n1 = ldg_u32((const uint32_t*)(kr + (c + 1) * 8 + 4));
+                }
+                float kf[8];
+                kf[0] = (float)((w0 >> (8 * 0)) & 0xffu);
+                kf[1] = (float)((w0 >> (8 * 1)) & 0xffu);
+                kf[2] = (float)((w0 >> (8 * 2)) & 0xffu);
+                kf[3] = (float)((w0 >> (8 * 3)) & 0xffu);
+                kf[4] = (float)((w1 >> (8 * 0)) & 0xffu);
+                kf[5] = (float)((w1 >> (8 * 1)) & 0xffu);
+                kf[6] = (float)((w1 >> (8 * 2)) & 0xffu);
+                kf[7] = (float)((w1 >> (8 * 3)) & 0xffu);
+                v20_u32x4 qc[G];
+#pragma unroll
+                for (int h = 0; h < G; ++h)
+                    qc[h] = *(const __attribute__((address_space(1))) v20_u32x4*)(qrow + (size_t)h * (size_t)A.q_hs + c * 8);
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const v20_u32x4 qw = qc[h];
+                    float a = s[h];
+                    a = fmaf(bf16w_lo(qw.x), kf[0], a);
+                    a = fmaf(bf16w_hi(qw.x), kf[1], a);
+                    a = fmaf(bf16w_lo(qw.y), kf[2], a);
+                    a = fmaf(bf16w_hi(qw.y), kf[3], a);
+                    a = fmaf(bf16w_lo(qw.z), kf[4], a);
+                    a = fmaf(bf16w_hi(qw.z), kf[5], a);
+                    a = fmaf(bf16w_lo(qw.w), kf[6], a);
+                    a = fmaf(bf16w_hi(qw.w), kf[7], a);
+                    s[h] = a;
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < G; ++h) s[h] -= 128.0f * qsum[h];
+        } else {
+            typedef const __attribute__((address_space(1))) v20_u32x4* gk4;
+            const uint16_t* __restrict__ kr = (const uint16_t*)A.kv + slot;
+            v20_u32x4 kn = *(gk4)kr;
+#pragma unroll 1
+            for (int c = 0; c < HD / 8; ++c) {
+                const v20_u32x4 kw = kn;
+                if (c + 1 < HD / 8) kn = *(gk4)(kr + (c + 1) * 8);
+                float kf[8];
+                kf[0] = bf16w_lo(kw.x); kf[1] = bf16w_hi(kw.x);
+                kf[2] = bf16w_lo(kw.y); kf[3] = bf16w_hi(kw.y);
+                kf[4] = bf16w_lo(kw.z); kf[5] = bf16w_hi(kw.z);
+                kf[6] = bf16w_lo(kw.w); kf[7] = bf16w_hi(kw.w);
+                v20_u32x4 qc[G];
+#pragma unroll
+                for (int h = 0; h < G; ++h)
+                    qc[h] = *(const __attribute__((address_space(1))) v20_u32x4*)(qrow + (size_t)h * (size_t)A.q_hs + c * 8);
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const v20_u32x4 qw = qc[h];
+                    float a = s[h];
+                    a = fmaf(bf16w_lo(qw.x), kf[0], a);
+                    a = fmaf(bf16w_hi(qw.x), kf[1], a);
+                    a = fmaf(bf16w_lo(qw.y), kf[2], a);
+                    a = fmaf(bf16w_hi(qw.y), kf[3], a);
+                    a = fmaf(bf16w_lo(qw.z), kf[4], a);
+                    a = fmaf(bf16w_hi(qw.z), kf[5], a);
+                    a = fmaf(bf16w_lo(qw.w), kf[6], a);
+                    a = fmaf(bf16w_hi(qw.w), kf[7], a);
+                    s[h] = a;
+                }
+            }
+        }
+
+        /* ---- online softmax, a tile at a time */
+        float p[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float sc = live ? (s[h] * km) * qk_scale : -INFINITY;
+            const float tmax = wave_max(sc);
+            const float mn = fmaxf(m[h], tmax);
+            if (mn == -INFINITY) { p[h] = 0.0f; continue; }   /* uniform: no live key yet */
+            const float alpha = (m[h] == -INFINITY) ? 0.0f : ex2((m[h] - mn) * kLog2e);
+            m[h] = mn;
+            p[h] = live ? ex2((sc - mn) * kLog2e) : 0.0f;
+            lsum[h] = lsum[h] * alpha + p[h];
+#pragma unroll
+            for (int e = 0; e < E; ++e) acc[h][e] *= alpha;
+        }
+        s_p[lane][0] = make_float4(p[0] * vm, p[1] * vm, p[2] * vm, p[3] * vm);
+        s_p[lane][1] = make_float4(p[4] * vm, p[5] * vm, p[6] * vm, p[7] * vm);
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+        /* ---- P*V, lane-per-dimension over the tile's live keys */
+        const int kc = (n - t0) < kWave ? (n - t0) : kWave;
+        const int kc4 = (kc + 3) & ~3;           /* past kc the lanes are dead keys (p = 0) */
+        const uint32_t slot_lo = (uint32_t)slot, slot_hi = (uint32_t)(slot >> 32);
+#pragma unroll 4
+        for (int k = 0; k < kc4; ++k) {
+            const size_t ks = ((size_t)(uint32_t)__builtin_amdgcn_readlane((int)slot_hi, k) << 32) |
+                              (size_t)(uint32_t)__builtin_amdgcn_readlane((int)slot_lo, k);
+            float vf[E];
+            if constexpr (KV_I8) {
+                const int8_t* __restrict__ vr = (const int8_t*)A.kv + ks + HD;
+                const uint32_t w = ldg_u32((const uint32_t*)(vr + lane * 4u)) ^ 0x80808080u;
+                vf[0] = (float)((w >> (8 * 0)) & 0xffu) - 128.0f;
+                vf[1] = (float)((w >> (8 * 1)) & 0xffu) - 128.0f;
+                vf[2] = (float)((w >> (8 * 2)) & 0xffu) - 128.0f;
+                vf[3] = (float)((w >> (8 * 3)) & 0xffu) - 128.0f;
+            } else {
+                const uint16_t* __restrict__ vr = (const uint16_t*)A.kv + ks + HD;
+                const v20_u32x2 w = *(const __attribute__((address_space(1))) v20_u32x2*)(vr + lane * 4u);
+                vf[0] = bf16w_lo(w.x); vf[1] = bf16w_hi(w.x);
+                vf[2] = bf16w_lo(w.y); vf[3] = bf16w_hi(w.y);
+            }
+            const float4 pa = s_p[k][0];
+            const float4 pb = s_p[k][1];
+            const float pk[G] = {pa.x, pa.y, pa.z, pa.w, pb.x, pb.y, pb.z, pb.w};
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+#pragma unroll
+                for (int e = 0; e < E; ++e) acc[h][e] = fmaf(pk[h], vf[e], acc[h][e]);
+            }
+        }
+        /* The next tile's weights overwrite these: every lane's reads first. */
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    }
+
+    /* ---- the row sums, then the waves' partials merged pairwise into wave 0 */
+    float l[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) l[h] = wave_sum(lsum[h]);
+    if constexpr (S > 1) {
+        float* s_acc = (float*)s_raw;
+        __syncthreads();                         /* every wave is past its last tile's weights */
+#pragma unroll
+        for (int step = S / 2; step >= 1; step /= 2) {
+            if (wv >= step && wv < 2 * step) {
+                float* dst = s_acc + (size_t)(wv - step) * G * HD;
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    *(float4*)(dst + h * HD + lane * 4u) = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
+                    if (lane == 0u) { s_m[wv][h] = m[h]; s_l[wv][h] = l[h]; }
+                }
+            }
+            __syncthreads();
+            if (wv < step) {
+                const float* src = s_acc + (size_t)wv * G * HD;
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float pm = s_m[wv + step][h], pl = s_l[wv + step][h];
+                    const float mx = fmaxf(m[h], pm);
+                    if (mx == -INFINITY) continue;
+                    const float a = (m[h] == -INFINITY) ? 0.0f : ex2((m[h] - mx) * kLog2e);
+                    const float b = (pm == -INFINITY) ? 0.0f : ex2((pm - mx) * kLog2e);
+                    const float4 o = *(const float4*)(src + h * HD + lane * 4u);
+                    acc[h][0] = acc[h][0] * a + o.x * b;
+                    acc[h][1] = acc[h][1] * a + o.y * b;
+                    acc[h][2] = acc[h][2] * a + o.z * b;
+                    acc[h][3] = acc[h][3] * a + o.w * b;
+                    l[h] = l[h] * a + pl * b;
+                    m[h] = mx;
+                }
+            }
+            __syncthreads();
+        }
+        if (wv != 0) return;
+    }
+
+    /* ---- epilogue (wave 0): the per-head kernel's gate + FWHT + int8 store */
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const size_t row_id = (size_t)row * (size_t)A.q_heads + (size_t)(h0 + h);
+        uint16_t* __restrict__ op = A.out + (size_t)row * (size_t)A.o_rs + (size_t)(h0 + h) * (size_t)A.o_hs;
+        uint8_t*  __restrict__ qp = A.q8 + row_id * (size_t)A.q8_ld;
+        float*    __restrict__ sp = A.q8_scale + row_id * (size_t)A.s_ld;
+        if (m[h] == -INFINITY || !(l[h] > 0.0f)) {
+            store_out_zero_ghq<HD>(op, qp, sp, lane);
+            continue;
+        }
+        const float inv_l = 1.0f / l[h];
+        float o[E];
+#pragma unroll
+        for (int e = 0; e < E; ++e) o[e] = acc[h][e] * inv_l;
+        store_out_ghq_lane<HD>(op, A.gate + row_id * (size_t)A.g_ld, qp, sp, lane, o,
+                               A.q8_align4, A.q8_align2);
+    }
+}
+
+/* The (row, KV head) form when the step is the QSA prefill's: one row a query, no window, no
+ * split, 8 heads a KV head at head_dim 256, enough rows to fill the card. 1 when not taken. */
+template <bool KV_I8>
+static int launch_qsa_g8(const AttnArgs& A, hipStream_t stream) {
+    if (!v20_qsa_g8_on()) return 1;
+    if (A.cu || A.uniform_qlen != 1 || A.window != 0 || A.splits != 1 || A.gqa != kG8Heads ||
+        A.total_q < kG8MinRows || A.num_seqs != A.total_q || A.block_size <= 0)
+        return 1;
+    if (((uintptr_t)A.q & 3u) || (A.q_hs & 1) || (A.q_rs & 1)) return 1;
+    if (!KV_I8 && ((((uintptr_t)A.kv) & 15u) || (A.kv_sb & 7) || (A.kv_sh & 7) || (A.kv_so & 7)))
+        return 1;
+    if (KV_I8 && ((((uintptr_t)A.kv) & 3u) || (A.kv_sb & 3) || (A.kv_sh & 3) || (A.kv_so & 3)))
+        return 1;
+    /* Key splits a (row, KV head): enough waves that the last round of a ~3-wave/SIMD card is not
+     * a near-empty one (384 rows x 2 KV heads alone is 768 waves against ~720 slots on 60 CUs). */
+    const long long base = (long long)A.total_q * (long long)A.kv_heads;
+    const dim3 grid((uint32_t)A.total_q, (uint32_t)A.kv_heads);
+    int sp = v20_qsa_g8_split();
+    if (!sp) sp = base >= 2048 ? 1 : base >= 1024 ? 2 : 4;
+    if (sp == 1)
+        hipLaunchKernelGGL((attn_qsa_g8_kernel<KV_I8, 1>), grid, dim3(kWave), 0, stream, A);
+    else if (sp == 2)
+        hipLaunchKernelGGL((attn_qsa_g8_kernel<KV_I8, 2>), grid, dim3(2 * kWave), 0, stream, A);
+    else
+        hipLaunchKernelGGL((attn_qsa_g8_kernel<KV_I8, 4>), grid, dim3(4 * kWave), 0, stream, A);
+    return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
+}
+
 /* ================================================================== split-KV combine kernel */
 template <int HD, bool GHQ = false>
 __global__ __launch_bounds__(kWave) void attn_combine_kernel(
@@ -1220,9 +1580,13 @@ static int attn_paged_dispatch(const RadArgs* a, RadStream stream) {
     if constexpr (GHQ) {
         if (is_i8) {
             if (head_dim == 128) return launch_attn_hd<128, true,  ATTN_GHQ>(A, hs);
+            const int g8 = launch_qsa_g8<true>(A, hs);
+            if (g8 != 1) return g8;
             return launch_attn_hd<256, true,  ATTN_GHQ>(A, hs);
         } else {
             if (head_dim == 128) return launch_attn_hd<128, false, ATTN_GHQ>(A, hs);
+            const int g8 = launch_qsa_g8<false>(A, hs);
+            if (g8 != 1) return g8;
             return launch_attn_hd<256, false, ATTN_GHQ>(A, hs);
         }
     } else {
