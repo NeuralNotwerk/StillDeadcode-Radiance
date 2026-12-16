@@ -4037,6 +4037,108 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
     }
 }
 
+/* RADIANCE_V20_I8A8_SA=1 (off by default): the M > 16 product with one output column a lane and
+ * the activations as scalars. A workgroup is still a 64-row x 64-column tile of four waves, but
+ * wave w owns rows 16 w .. 16 w + 15 and lane l column n0 + l. A row's activation word is the
+ * same for every lane, so it is loaded into a scalar register (s_load_dword) and never staged;
+ * only the weights go through LDS, laid out [K word][column] so a wave reads a K word of all its
+ * 64 columns in one ds_read. That is one LDS read for sixteen v_dot4 where the tiled kernel does
+ * eight (four activation, four weight words for sixteen), and no activation staging at all.
+ * The int32 sum of a (row, column, 128-K group) is the same integer in any order, and the fold is
+ * the tiled kernel's expression, so the output is bit-identical.
+ * Needs 16-byte-aligned A rows (the scalar loads) and B rows.
+ * shortcut: an environment gate until it is measured against i8a8_tiled_kernel. */
+constexpr int kI8SaRows = 16;            /* rows a wave */
+constexpr int kI8SaPad  = 65;            /* 64 columns + 1 dword bank pad */
+
+__global__ __launch_bounds__(kI8TileThreads) __attribute__((amdgpu_waves_per_eu(4, 4)))
+void i8a8_sa_kernel(
+    const int8_t* __restrict__ A, const float* __restrict__ AS,
+    const int8_t* __restrict__ B, const uint16_t* __restrict__ BS,
+    uint16_t* __restrict__ Y, int M, int N, int G,
+    int a_ld, int sa_ld, int b_ld, int sb_ld, int y_ld) {
+    constexpr int R = kI8SaRows;
+    __shared__ uint32_t sB[16][kI8SaPad];           /* a half's 16 K words of the tile's 64 columns */
+
+    const int tid    = (int)threadIdx.x;
+    const int lane   = tid & (kWave - 1);
+    /* The wave's number as a scalar, so every address built from it is uniform. */
+    const int wv     = (int)__builtin_amdgcn_readfirstlane((unsigned)(tid >> 6));
+    const int m0     = (int)blockIdx.y * 64 + wv * R;
+    const int n0     = (int)blockIdx.x * kI8TN;
+    const int n      = n0 + lane;
+    const int st_row = tid >> 2;                    /* staging: column n0 + st_row ... */
+    const int st_stp = tid & 3;                     /* ... and four of its sixteen K words */
+    const bool b_on  = n0 + st_row < N;
+    const int nrow   = M - m0 < R ? (M - m0 > 0 ? M - m0 : 0) : R;   /* this wave's live rows */
+
+    float acc[R];
+    int32_t sub[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) { acc[r] = 0.0f; sub[r] = 0; }
+
+    /* The next half's weight words go into registers a step ahead, behind the dot products. */
+    v20_u32x4 bv;
+    auto load_half = [&](int s) {
+        const size_t k_base = (size_t)(s >> 1) * kBlock + (size_t)(s & 1) * 64;
+        if (b_on)
+            bv = load_i8x16<true, false>(
+                B + (size_t)(n0 + st_row) * b_ld + k_base + (size_t)st_stp * 16);
+    };
+    if (G > 0) load_half(0);
+
+    for (int g = 0; g < G; ++g) {
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            sB[st_stp * 4 + 0][st_row] = b_on ? bv.x : 0u;
+            sB[st_stp * 4 + 1][st_row] = b_on ? bv.y : 0u;
+            sB[st_stp * 4 + 2][st_row] = b_on ? bv.z : 0u;
+            sB[st_stp * 4 + 3][st_row] = b_on ? bv.w : 0u;
+            __syncthreads();
+            if (2 * g + half + 1 < 2 * G) load_half(2 * g + half + 1);
+
+            if (nrow > 0) {
+                /* Row r's sixteen activation words of this half, one K word at a time, as scalars. A
+                 * row past the wave's last live one reads the last live row again; its sums
+                 * are never stored. */
+                const int8_t* ab = A + (size_t)m0 * a_ld + (size_t)g * kBlock + (size_t)half * 64;
+                /* Not unrolled: unrolled, the compiler loads whole rows into scalar registers
+                 * and spills hundreds of them. */
+#pragma unroll 1
+                for (int c = 0; c < 16; ++c) {
+                    uint32_t a0[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int rr = r < nrow ? r : nrow - 1;
+                        a0[r] = *((const uint32_t*)(ab + (size_t)rr * a_ld) + c);
+                    }
+                    const uint32_t b0 = sB[c][lane];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) sub[r] = sdot4_i8x4(a0[r], b0, sub[r]);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (nrow > 0) {
+            const float sb = (n < N) ? bf16_to_f32((uint16_t)ldg_u16(BS + (size_t)n * sb_ld + g)) : 0.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int rr = r < nrow ? r : nrow - 1;
+                const float sa = AS[(size_t)(m0 + rr) * sa_ld + g];
+                acc[r] = acc[r] + ((float)sub[r] * sa) * sb;
+                sub[r] = 0;
+            }
+        }
+    }
+
+    if (n < N) {
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r < nrow) Y[(size_t)(m0 + r) * y_ld + n] = f32_to_bf16(acc[r]);
+    }
+}
+
 }  /* namespace */
 
 /* ================================================================== exported entry points */
@@ -4453,7 +4555,16 @@ extern "C" int v20_rad_gemm_i8a8(const RadArgs* a, RadStream stream) {
             else if (b_al16)           V20_I8_TILE_AL(TMV, false, true);                          \
             else                       V20_I8_TILE_AL(TMV, false, false);                         \
         } while (0)
-        V20_I8_TILE(64);
+        static const bool sa_on = [] {
+            const char* v = std::getenv("RADIANCE_V20_I8A8_SA");
+            return v && v[0] == '1' && !v[1];
+        }();
+        if (sa_on && a_al16 && b_al16)
+            i8a8_sa_kernel<<<grid, block, 0, st>>>(
+                Ap, ASp, Bp, BSp, Yp, (int)M, (int)N, (int)G,
+                (int)a_ld, (int)sa_ld, (int)b_ld, (int)sb_ld, (int)y_ld);
+        else
+            V20_I8_TILE(64);
 #undef V20_I8_TILE
 #undef V20_I8_TILE_AL
     }
