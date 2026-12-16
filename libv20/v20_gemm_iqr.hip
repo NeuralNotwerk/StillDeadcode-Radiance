@@ -19,6 +19,7 @@
  *   - __builtin_nontemporal_load for weight streaming at decode (M <= 4)
  */
 
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include "v20_common.h"
@@ -3925,7 +3926,7 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     const int8_t* __restrict__ B, const uint16_t* __restrict__ BS,
     uint16_t* __restrict__ Y, int M, int N, int G,
-    int a_ld, int sa_ld, int b_ld, int sb_ld, int y_ld) {
+    int a_ld, int sa_ld, int b_ld, int sb_ld, int y_ld, int pf) {
     static_assert(TM == 16 || TM == 64, "TM must be 16 or 64");
     constexpr int MI = TM / 16;
 
@@ -3952,7 +3953,8 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
      * before half s's dot products: gfx906 drains every outstanding load at each s_barrier, and
      * with the loads issued just ahead of the barrier (and the scale loads just ahead of the next
      * half's) every half paid a memory round trip with the workgroup idle. Same values, same
-     * order of operations: bit-identical. */
+     * order of operations: bit-identical. pf = 0 keeps the loads where they are used (the launch
+     * picks it: measured on gfx906, the prefetch loses 5% at K = 4096 and M = 768). */
     v20_u32x4 av, bv;
     const bool a_on = st_row < TM && m0 + st_row < M;
     const bool b_on = n0 + st_row < N;
@@ -3965,12 +3967,13 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
             bv = load_i8x16<B_ALIGN16, false>(
                 B + (size_t)(n0 + st_row) * b_ld + k_base + (size_t)st_stp * 16);
     };
-    if (G > 0) load_half(0);
+    if (pf && G > 0) load_half(0);
 
     for (int g = 0; g < G; ++g) {
         float sa[MI], sb[4];
 #pragma unroll 1
         for (int half = 0; half < 2; ++half) {
+            if (!pf) load_half(2 * g + half);
             if (st_row < TM) {
                 sA[st_row][st_stp * 4 + 0] = a_on ? av.x : 0u;
                 sA[st_row][st_stp * 4 + 1] = a_on ? av.y : 0u;
@@ -3982,8 +3985,8 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
             sB[st_row][st_stp * 4 + 2] = b_on ? bv.z : 0u;
             sB[st_row][st_stp * 4 + 3] = b_on ? bv.w : 0u;
             __syncthreads();
-            if (2 * g + half + 1 < 2 * G) load_half(2 * g + half + 1);
-            if (half == 0) {
+            if (pf && 2 * g + half + 1 < 2 * G) load_half(2 * g + half + 1);
+            if (half == (pf ? 0 : 1)) {
 #pragma unroll
                 for (int i = 0; i < MI; ++i) {
                     const int m = m0 + tr + i * 16;
@@ -4431,10 +4434,17 @@ extern "C" int v20_rad_gemm_i8a8(const RadArgs* a, RadStream stream) {
     } else {
         const dim3 grid((unsigned)((N + kI8TN - 1) / kI8TN), (unsigned)((M + 63) / 64));
         const dim3 block(kI8TileThreads);
+        /* The one-step-ahead loads: on unless the shape is one they were measured to lose on
+         * (Vega 20, K >= 4096 with M >= 512: +5%). RADIANCE_V20_I8A8_PREFETCH=0|1 forces it. */
+        static const int pf_env = [] {
+            const char* v = std::getenv("RADIANCE_V20_I8A8_PREFETCH");
+            return v && (v[0] == '0' || v[0] == '1') && !v[1] ? v[0] - '0' : -1;
+        }();
+        const int pf = pf_env >= 0 ? pf_env : !((int64_t)G * kBlock >= 4096 && M >= 512);
 #define V20_I8_TILE_AL(TMV, AA, BA)                                                               \
         i8a8_tiled_kernel<TMV, AA, BA><<<grid, block, 0, st>>>(                                   \
             Ap, ASp, Bp, BSp, Yp, (int)M, (int)N, (int)G,                                         \
-            (int)a_ld, (int)sa_ld, (int)b_ld, (int)sb_ld, (int)y_ld)
+            (int)a_ld, (int)sa_ld, (int)b_ld, (int)sb_ld, (int)y_ld, pf)
 #define V20_I8_TILE(TMV)                                                                          \
         do {                                                                                      \
             if (a_al16 && b_al16)      V20_I8_TILE_AL(TMV, true, true);                           \
