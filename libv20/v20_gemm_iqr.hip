@@ -3948,43 +3948,53 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
         for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; sub[i][j] = 0; }
     }
 
+    /* Half s + 1's activation and weight words, and group g's scales, are loaded into registers
+     * before half s's dot products: gfx906 drains every outstanding load at each s_barrier, and
+     * with the loads issued just ahead of the barrier (and the scale loads just ahead of the next
+     * half's) every half paid a memory round trip with the workgroup idle. Same values, same
+     * order of operations: bit-identical. */
+    v20_u32x4 av, bv;
+    const bool a_on = st_row < TM && m0 + st_row < M;
+    const bool b_on = n0 + st_row < N;
+    auto load_half = [&](int s) {
+        const size_t k_base = (size_t)(s >> 1) * kBlock + (size_t)(s & 1) * 64;
+        if (a_on)
+            av = load_i8x16<A_ALIGN16, false>(
+                A + (size_t)(m0 + st_row) * a_ld + k_base + (size_t)st_stp * 16);
+        if (b_on)
+            bv = load_i8x16<B_ALIGN16, false>(
+                B + (size_t)(n0 + st_row) * b_ld + k_base + (size_t)st_stp * 16);
+    };
+    if (G > 0) load_half(0);
+
     for (int g = 0; g < G; ++g) {
+        float sa[MI], sb[4];
 #pragma unroll 1
         for (int half = 0; half < 2; ++half) {
-            const size_t k_base = (size_t)g * kBlock + (size_t)half * 64;
-
             if (st_row < TM) {
-                const int am = m0 + st_row;
-                if (am < M) {
-                    const v20_u32x4 av = load_i8x16<A_ALIGN16, false>(
-                        A + (size_t)am * a_ld + k_base + (size_t)st_stp * 16);
-                    sA[st_row][st_stp * 4 + 0] = av.x;
-                    sA[st_row][st_stp * 4 + 1] = av.y;
-                    sA[st_row][st_stp * 4 + 2] = av.z;
-                    sA[st_row][st_stp * 4 + 3] = av.w;
-                } else {
-                    sA[st_row][st_stp * 4 + 0] = 0u;
-                    sA[st_row][st_stp * 4 + 1] = 0u;
-                    sA[st_row][st_stp * 4 + 2] = 0u;
-                    sA[st_row][st_stp * 4 + 3] = 0u;
+                sA[st_row][st_stp * 4 + 0] = a_on ? av.x : 0u;
+                sA[st_row][st_stp * 4 + 1] = a_on ? av.y : 0u;
+                sA[st_row][st_stp * 4 + 2] = a_on ? av.z : 0u;
+                sA[st_row][st_stp * 4 + 3] = a_on ? av.w : 0u;
+            }
+            sB[st_row][st_stp * 4 + 0] = b_on ? bv.x : 0u;
+            sB[st_row][st_stp * 4 + 1] = b_on ? bv.y : 0u;
+            sB[st_row][st_stp * 4 + 2] = b_on ? bv.z : 0u;
+            sB[st_row][st_stp * 4 + 3] = b_on ? bv.w : 0u;
+            __syncthreads();
+            if (2 * g + half + 1 < 2 * G) load_half(2 * g + half + 1);
+            if (half == 0) {
+#pragma unroll
+                for (int i = 0; i < MI; ++i) {
+                    const int m = m0 + tr + i * 16;
+                    sa[i] = (m < M) ? ldg_f32(AS + (size_t)m * sa_ld + g) : 0.0f;
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int n = n0 + tc + j * 16;
+                    sb[j] = (n < N) ? bf16_to_f32((uint16_t)ldg_u16(BS + (size_t)n * sb_ld + g)) : 0.0f;
                 }
             }
-
-            const int bn = n0 + st_row;
-            if (bn < N) {
-                const v20_u32x4 bv = load_i8x16<B_ALIGN16, false>(
-                    B + (size_t)bn * b_ld + k_base + (size_t)st_stp * 16);
-                sB[st_row][st_stp * 4 + 0] = bv.x;
-                sB[st_row][st_stp * 4 + 1] = bv.y;
-                sB[st_row][st_stp * 4 + 2] = bv.z;
-                sB[st_row][st_stp * 4 + 3] = bv.w;
-            } else {
-                sB[st_row][st_stp * 4 + 0] = 0u;
-                sB[st_row][st_stp * 4 + 1] = 0u;
-                sB[st_row][st_stp * 4 + 2] = 0u;
-                sB[st_row][st_stp * 4 + 3] = 0u;
-            }
-            __syncthreads();
 
 #pragma unroll 1
             for (int kc = 0; kc < 16; ++kc) {
@@ -4002,17 +4012,6 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
             __syncthreads();
         }
 
-        float sa[MI], sb[4];
-#pragma unroll
-        for (int i = 0; i < MI; ++i) {
-            const int m = m0 + tr + i * 16;
-            sa[i] = (m < M) ? ldg_f32(AS + (size_t)m * sa_ld + g) : 0.0f;
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int n = n0 + tc + j * 16;
-            sb[j] = (n < N) ? bf16_to_f32((uint16_t)ldg_u16(BS + (size_t)n * sb_ld + g)) : 0.0f;
-        }
 #pragma unroll
         for (int i = 0; i < MI; ++i) {
 #pragma unroll
