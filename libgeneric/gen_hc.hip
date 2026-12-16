@@ -1147,6 +1147,121 @@ __global__ __launch_bounds__(256) void hc_up_i8_gemm_kernel(const int8_t* __rest
     }
 }
 
+/* RADIANCE_HC_DOWN_I8=1: off by default. With RADIANCE_HC_UP_I8=1 on the fp16 tiled path, a prefill
+ * read takes its down product as an int8 GEMM too: N to int8 at absmax / 127 with an f32 scale a
+ * group of 128 (hc_n_i8_kernel), W_down re-encoded once a tensor like W_up (hc_up_i8_pack_kernel:
+ * the stored rows have the same layout), and d's sums by sdot4 over kDownI8Ks splits of K
+ * (hc_down_i8_gemm_kernel) finished by hc_down_fin_kernel. v_dot4 carries four products an
+ * instruction against v_dot2's two, and the split fills the card: the fp16 tiled down is 96
+ * workgroups at 768 rows, each walking all hc*n values. A numeric change (d feeds only the up
+ * product, whose sigmoid damps it), to be gated on greedy text and logprobs like UP_I8.
+ * shortcut: an environment gate until measured. */
+bool hc_down_i8_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_HC_DOWN_I8");
+        return v && !std::strcmp(v, "1");
+    }();
+    return on;
+}
+
+constexpr int kDownI8Ks = 8;     /* K splits: hc*n / 8 values (whole scale groups) a workgroup */
+constexpr int kDownI8Par = 8;    /* hc_n_i8_kernel: workgroups a row */
+
+/* N[m] -> int8 codes and an f32 scale a group of 128. Workgroup (m, y) takes a kDownI8Par-th of
+ * the row's groups. */
+__global__ __launch_bounds__(kI8Grp) void hc_n_i8_kernel(const uint16_t* __restrict__ N, long hn,
+                                                         int8_t* __restrict__ q,
+                                                         float* __restrict__ s) {
+    __shared__ float red[kI8Grp];
+    const int t = threadIdx.x;
+    const long m = blockIdx.x;
+    const int ng = (int)(hn / kI8Grp), per = ng / kDownI8Par;
+    for (int g = (int)blockIdx.y * per; g < ((int)blockIdx.y + 1) * per; ++g) {
+        const long k = (long)g * kI8Grp + t;
+        const float v = gen_bf2f(N[m * hn + k]);
+        const float sf = __fdiv_rn(hc_i8_absmax(red, t, v), 127.0f);
+        q[m * hn + k] = hc_i8_code(v, sf);
+        if (t == 0) s[m * ng + g] = sf;
+    }
+}
+
+/* dpart[z, m, j] = sum over split z's groups of sub_g * as[m, g] * bs[j, g]: hc_up_i8_gemm_kernel's
+ * tile (64 rows x 64 outputs, 16 x 16 threads of 4 x 4 sums) over K / kDownI8Ks values. */
+__global__ __launch_bounds__(256) void hc_down_i8_gemm_kernel(const int8_t* __restrict__ A,
+                                                              const float* __restrict__ AS,
+                                                              const int8_t* __restrict__ B,
+                                                              const uint16_t* __restrict__ BS,
+                                                              float* __restrict__ dpart, int M,
+                                                              int N, long K) {
+    constexpr int MI = kI8TM / 16;
+    __shared__ uint32_t sA[kI8TM][kI8Pad];
+    __shared__ uint32_t sB[kI8TN][kI8Pad];
+    const int tid = threadIdx.x, tr = tid >> 4, tc = tid & 15;
+    const int m0 = (int)blockIdx.y * kI8TM, n0 = (int)blockIdx.x * kI8TN;
+    const int st_row = tid >> 2, st_stp = tid & 3;
+    const int ng = (int)(K / kI8Grp), per = ng / kDownI8Ks;
+    const int g0 = (int)blockIdx.z * per;
+    float acc[MI][4];
+    int32_t sub[MI][4];
+#pragma unroll
+    for (int i = 0; i < MI; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; sub[i][j] = 0; }
+
+    for (int g = g0; g < g0 + per; ++g) {
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            const long kb = (long)g * kI8Grp + half * 64 + st_stp * 16;
+            const int am = m0 + st_row;
+            const uint4 av = am < M ? *(const uint4*)(A + (long)am * K + kb) : make_uint4(0, 0, 0, 0);
+            sA[st_row][st_stp * 4 + 0] = av.x; sA[st_row][st_stp * 4 + 1] = av.y;
+            sA[st_row][st_stp * 4 + 2] = av.z; sA[st_row][st_stp * 4 + 3] = av.w;
+            const int bn = n0 + st_row;   /* N is a multiple of kI8TN */
+            const uint4 bv = *(const uint4*)(B + (long)bn * K + kb);
+            sB[st_row][st_stp * 4 + 0] = bv.x; sB[st_row][st_stp * 4 + 1] = bv.y;
+            sB[st_row][st_stp * 4 + 2] = bv.z; sB[st_row][st_stp * 4 + 3] = bv.w;
+            __syncthreads();
+#pragma unroll 1
+            for (int kc = 0; kc < 16; ++kc) {
+                uint32_t af[MI], bf[4];
+#pragma unroll
+                for (int i = 0; i < MI; ++i) af[i] = sA[tr + i * 16][kc];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) bf[j] = sB[tc + j * 16][kc];
+#pragma unroll
+                for (int i = 0; i < MI; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        sub[i][j] = __builtin_amdgcn_sdot4((int)af[i], (int)bf[j], sub[i][j], false);
+            }
+            __syncthreads();
+        }
+        float sa[MI], sb[4];
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+            const int m = m0 + tr + i * 16;
+            sa[i] = m < M ? AS[(long)m * ng + g] : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sb[j] = gen_bf2f(BS[(long)(n0 + tc + j * 16) * ng + g]);
+#pragma unroll
+        for (int i = 0; i < MI; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[i][j] = __fadd_rn(acc[i][j], __fmul_rn(__fmul_rn((float)sub[i][j], sa[i]), sb[j]));
+                sub[i][j] = 0;
+            }
+    }
+#pragma unroll
+    for (int i = 0; i < MI; ++i) {
+        const int m = m0 + tr + i * 16;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            dpart[((long)blockIdx.z * M + m) * N + n0 + tc + j * 16] = acc[i][j];
+    }
+}
+
 struct UpI8 {
     const void* key = nullptr;
     int8_t* q = nullptr;
@@ -1155,6 +1270,7 @@ struct UpI8 {
 std::mutex g_up_i8_mu;
 std::vector<UpI8> g_up_i8;
 std::atomic<long long> g_up_i8_reads{0}, g_up_i8_fallback{0};
+std::atomic<long long> g_down_i8_reads{0}, g_down_i8_fallback{0};
 
 struct UpI8AtExit {
     ~UpI8AtExit() {
@@ -1163,6 +1279,10 @@ struct UpI8AtExit {
             std::fprintf(stderr, "[hc_read up_i8] %lld prefill reads took the int8 up product, "
                                  "%lld fell back (%zu W_up tensors encoded)\n",
                          r, f, g_up_i8.size());
+        const long long dr = g_down_i8_reads.load(), df = g_down_i8_fallback.load();
+        if (dr || df)
+            std::fprintf(stderr, "[hc_read down_i8] %lld prefill reads took the int8 down product, "
+                                 "%lld fell back\n", dr, df);
     }
 };
 UpI8AtExit g_up_i8_at_exit;
@@ -1209,7 +1329,8 @@ bool up_i8_get(const void* up, long rb, long long hn, int lr, int G, UpI8* out) 
     return true;
 }
 
-int64_t read_scratch(long long M, long long hn, long long lr) {
+/* The read's scratch before RADIANCE_HC_DOWN_I8's part, which is laid out after it. */
+int64_t read_scratch_base(long long M, long long hn, long long lr) {
     const long long Ms = M < kSmallM ? M : kSmallM;
     const long long ks = hc_down_splitk();
     /* RADIANCE_HC_UP_I8: G holds every row, then d's int8 codes and scales. */
@@ -1218,6 +1339,21 @@ int64_t read_scratch(long long M, long long hn, long long lr) {
     return align256(M * hn * 2) + align256(M * lr * 4) + align256(Mg * hn * 2) +
            (ks > 1 && M > kSmallM ? ks * M * lr * 4 : 0) +
            (i8 ? align256(M * lr) + align256(M * (lr / kI8Grp) * 4) : 0);
+}
+
+/* RADIANCE_HC_DOWN_I8 can serve this read's shape (the weights' encode may still fail). */
+bool down_i8_shape(long long M, long long hn, long long lr) {
+    return hc_down_i8_on() && hc_up_i8_on() && M > kSmallM && lr % kI8Grp == 0 &&
+           lr % kI8TN == 0 && hn % ((long long)kI8Grp * kDownI8Ks) == 0 &&
+           hn % ((long long)kI8Grp * kDownI8Par) == 0 && rad_gpu_hc8::kDownGroup == kI8Grp;
+}
+
+int64_t read_scratch(long long M, long long hn, long long lr) {
+    /* RADIANCE_HC_DOWN_I8: N's int8 codes, its scales, and the kDownI8Ks partial sums. */
+    return align256(read_scratch_base(M, hn, lr)) +
+           (down_i8_shape(M, hn, lr)
+                ? align256(M * hn) + align256(M * (hn / kI8Grp) * 4) + kDownI8Ks * M * lr * 4
+                : 0);
 }
 
 bool contig_rows(const RadTensor* t) { return t && t->data && gen_contig(t); }
@@ -1490,7 +1626,28 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
         /* lr a multiple of 128: down's tiles are whole 64-output tiles' worth of rows to stage
          * (the last guarded), mix_up's group (lr / 4) a whole number of 32-value steps. */
         const unsigned rb_ht = (unsigned)((M + kHtRows - 1) / kHtRows);
-        if (P.ks > 1) {
+        UpI8 wd8;
+        const bool d8 = down_i8_shape(M, hn, lr) &&
+                        up_i8_get(P.down, P.down_rb, lr, (int)hn, (int)rad_gpu_hc8::kDownGroup, &wd8);
+        if (hc_down_i8_on()) (d8 ? g_down_i8_reads : g_down_i8_fallback).fetch_add(1);
+        if (d8) {
+            char* p8 = (char*)a->scratch + align256(read_scratch_base(M, hn, lr));
+            int8_t* nq = (int8_t*)p8;
+            float* ns = (float*)(p8 + align256(M * hn));
+            ReadP F = P;
+            F.dpart = (float*)(p8 + align256(M * hn) + align256(M * (hn / kI8Grp) * 4));
+            F.ks = kDownI8Ks;
+            GEN_KLAUNCH(GEN_KNAME(hc_n_i8_kernel), dim3((unsigned)M, kDownI8Par), dim3(kI8Grp), st,
+                        (const uint16_t*)P.N, (long)hn, nq, ns);
+            GEN_KLAUNCH(GEN_KNAME(hc_down_i8_gemm_kernel),
+                        dim3((unsigned)(lr / kI8TN), (unsigned)((M + kI8TM - 1) / kI8TM),
+                             kDownI8Ks),
+                        dim3(256), st, (const int8_t*)nq, (const float*)ns,
+                        (const int8_t*)wd8.q, (const uint16_t*)wd8.s, F.dpart, (int)M, (int)lr,
+                        (long)hn);
+            GEN_KLAUNCH(GEN_KNAME(hc_down_fin_kernel),
+                        dim3((unsigned)((M * lr + 255) / 256)), dim3(256), st, F);
+        } else if (P.ks > 1) {
             GEN_KLAUNCH(GEN_KNAME(hc_down_h16_kernel<true>),
                         dim3((unsigned)((lr + kHtDownCols - 1) / kHtDownCols), rb_ht,
                              (unsigned)P.ks),
