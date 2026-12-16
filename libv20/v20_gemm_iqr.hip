@@ -4434,13 +4434,14 @@ extern "C" int v20_rad_gemm_i8a8(const RadArgs* a, RadStream stream) {
     } else {
         const dim3 grid((unsigned)((N + kI8TN - 1) / kI8TN), (unsigned)((M + 63) / 64));
         const dim3 block(kI8TileThreads);
-        /* The one-step-ahead loads: on unless the shape is one they were measured to lose on
-         * (Vega 20, K >= 4096 with M >= 512: +5%). RADIANCE_V20_I8A8_PREFETCH=0|1 forces it. */
+        /* The one-step-ahead loads: on unless the shape is the one they were measured to lose on
+         * (Vega 20: K = 4096 with M >= 512, +2 to +6%; K = 10240 gains 8% at the same M, and the
+         * reason is not known). RADIANCE_V20_I8A8_PREFETCH=0|1 forces it. */
         static const int pf_env = [] {
             const char* v = std::getenv("RADIANCE_V20_I8A8_PREFETCH");
             return v && (v[0] == '0' || v[0] == '1') && !v[1] ? v[0] - '0' : -1;
         }();
-        const int pf = pf_env >= 0 ? pf_env : !((int64_t)G * kBlock >= 4096 && M >= 512);
+        const int pf = pf_env >= 0 ? pf_env : !((int64_t)G * kBlock == 4096 && M >= 512);
 #define V20_I8_TILE_AL(TMV, AA, BA)                                                               \
         i8a8_tiled_kernel<TMV, AA, BA><<<grid, block, 0, st>>>(                                   \
             Ap, ASp, Bp, BSp, Yp, (int)M, (int)N, (int)G,                                         \
