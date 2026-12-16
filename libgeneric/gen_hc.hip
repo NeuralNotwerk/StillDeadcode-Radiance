@@ -1290,13 +1290,19 @@ UpI8AtExit g_up_i8_at_exit;
 /* The int8 copy of one W_up tensor, encoded on first use; false (the caller takes
  * hc_mix_h16_kernel) when the device has no room or the encode fails. */
 bool up_i8_get(const void* up, long rb, long long hn, int lr, int G, UpI8* out) {
-    std::lock_guard<std::mutex> lk(g_up_i8_mu);
-    for (const UpI8& u : g_up_i8)
-        if (u.key == up) { *out = u; return true; }
-    static bool told = false;
+    {
+        std::lock_guard<std::mutex> lk(g_up_i8_mu);
+        for (const UpI8& u : g_up_i8)
+            if (u.key == up) { *out = u; return true; }
+    }
+    /* The encode runs outside the lock: a tensor is one device's, and that device's reads come
+     * from one thread, so no other thread encodes this key; holding the lock made every pipeline
+     * stage's first reads wait for the other stages' encodes (measured: 5.6 ms a read on the last
+     * stage, 16.5 ms on the first, for the first 80 reads). */
+    static std::atomic<bool> told{false};
     auto why = [](const char* w, int e) {
-        if (!told) std::fprintf(stderr, "[hc_read up_i8] falling back: %s (hip %d)\n", w, e);
-        told = true;
+        if (!told.exchange(true))
+            std::fprintf(stderr, "[hc_read up_i8] falling back: %s (hip %d)\n", w, e);
         return false;
     };
     UpI8 u;
@@ -1318,6 +1324,7 @@ bool up_i8_get(const void* up, long rb, long long hn, int lr, int G, UpI8* out) 
     const hipError_t ke = hipStreamSynchronize(es);
     (void)hipStreamDestroy(es);
     if (ke != hipSuccess) { (void)hipGetLastError(); return why("encode", (int)ke); }
+    std::lock_guard<std::mutex> lk(g_up_i8_mu);
     if (g_up_i8.empty()) {
         int dev = -1;
         (void)hipGetDevice(&dev);
