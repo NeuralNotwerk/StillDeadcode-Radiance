@@ -939,6 +939,207 @@ __global__ __launch_bounds__(kGroups * 32, 2) void moe_iqr_expert_kernel(MoeP P)
     }
 }
 
+/* RADIANCE_MOE_EXPERT_R32=1 (off by default): moe_iqr_expert_kernel with 32-row passes, so a
+ * thread holds 2 x 8 sums instead of 4 x 8 and the kernel fits three waves a SIMD (and three
+ * workgroups a CU: 21.5 KiB of tiles) without the expert kernel's spills. It was measured
+ * register-bound on gfx906: at 64-K steps more occupancy lost to the spills it cost. An expert
+ * past 32 rows decodes twice as often. Same per-(row, block) int32 sums and fold: bit-identical.
+ * shortcut: an environment gate until it is measured against the expert kernel. */
+constexpr int kR32Rows = 32;
+
+bool moe_expert_r32_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_MOE_EXPERT_R32");
+        return v && !std::strcmp(v, "1");
+    }();
+    return on;
+}
+
+template <int RI>
+__device__ __forceinline__ void expert_r32_dot(const uint32_t (&sA)[kR32Rows][kTiledPad],
+                                               const uint32_t (&sB)[kTiledCols][kTiledPad],
+                                               int tr, int tc, const bool (&on)[2],
+                                               const int (&tko)[2], const MoeP& P, int kb,
+                                               float f_kb, float (&acc)[2][8]) {
+    int sub[RI][8];
+#pragma unroll
+    for (int i = 0; i < RI; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sub[i][j] = 0;
+#pragma unroll 4
+    for (int kc = 0; kc < 32; ++kc) {
+        uint32_t a[RI];
+#pragma unroll
+        for (int i = 0; i < RI; ++i) a[i] = sA[tr + 16 * i][kc];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t w = sB[16 * j + tc][kc];
+#pragma unroll
+            for (int i = 0; i < RI; ++i) sub[i][j] = dot4_ss(w, a[i], sub[i][j]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RI; ++i) {
+        if (!on[i]) continue;
+        const float sa = __fmul_rn(P.as[(long)tko[i] * P.as_ld + ((kb * 128) >> P.a_shift)], f_kb);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = __fadd_rn(acc[i][j], __fmul_rn((float)sub[i][j], sa));
+    }
+}
+
+template <uint32_t B, uint32_t L>
+__global__ __launch_bounds__(kGroups * 32) __attribute__((amdgpu_waves_per_eu(3, 3)))
+void moe_iqr_expert_r32_kernel(MoeP P) {
+    static_assert(kGroups == 8, "eight tiles a workgroup, rows tr and tr + 16");
+    __shared__ uint32_t sA[kR32Rows][kTiledPad];       /* a pass's activation words of a block */
+    __shared__ uint32_t sB[kTiledCols][kTiledPad];   /* eight decoded tiles of a block */
+    __shared__ int stk[kR32Rows], sval[kR32Rows];        /* each row's activation row, and if it is live */
+    const int tid = threadIdx.x, lane = tid & 31, grp = tid >> 5;
+    const int tr = tid >> 4, tc = tid & 15;
+    const int ncol0 = (int)blockIdx.y * kTiledCols;
+    const int bx = (int)blockIdx.x;
+
+    const int nwe = P.n_expert * P.epar;
+    if (bx >= nwe) {
+        /* Rows off[n_expert] .. T - 1 of this workgroup's kR32Rows: zero, as the tiled kernel does. */
+        const long i = (long)(bx - nwe) * kR32Rows + (tid >> 3);
+        const long hi = P.off[P.n_expert];
+        if (i < P.T && i >= hi && i >= P.off[0]) {
+            uint16_t* yr = P.y + i * P.y_ld;
+            for (int u = 0; u < 16; ++u) {
+                const int c = ncol0 + (tid & 7) * 16 + u;
+                if (c < P.N) yr[c] = 0;
+            }
+        }
+        return;
+    }
+    /* Workgroup (e, p) takes passes p, p + epar, ... of expert e, so a hot expert's passes run on
+     * epar workgroups at once; each row is still one pass's, summed in the same order. */
+    const int e = bx % P.n_expert, p0 = bx / P.n_expert;
+    const long lo = P.off[e], hi = P.off[e + 1];
+    if (hi - lo < P.rmin || hi - lo > P.rmax) return;   /* the other launch's expert */
+    if (lo + (long)p0 * kR32Rows >= hi) return;
+
+    const Cls C = cls_at(P, e & ((1 << P.cshift) - 1));
+    const int idx = e >> P.cshift;
+    const uint8_t* W = C.wstr ? (const uint8_t*)C.w + (size_t)idx * (size_t)C.wstr
+                              : (const uint8_t*)C.w[idx];
+    const uint8_t* S = C.sstr ? (const uint8_t*)C.s + (size_t)idx * (size_t)C.sstr
+                              : (const uint8_t*)C.s[idx];
+    const int nkb = C.k / 128;
+    const Form f{ kTrellisMad, B, 0, L, 0, kRowF32, 0 };
+    const uint32_t* ab = (const uint32_t*)(W + aux_off(f, C.n, C.k));
+    const uint32_t A = ab[0], Bc = ab[1];
+    const float* rs = (const float*)S;
+    const float* cf = (const float*)(S + cf_off(f, C.n, C.k));
+    constexpr uint32_t seg = 8u * B;
+    constexpr uint32_t ub = 256u * B;
+
+    auto tile_row = [&](int j) {
+        const int ncol = ncol0 + 16 * j;
+        if (ncol >= P.N) return -1;
+        const int pp = ncol / P.fy, j0 = ncol - pp * P.fy;
+        return j0 < C.fc ? pp * C.fc + j0 : -1;
+    };
+    const int dw = tile_row(grp);
+    const int drt = dw >= 0 ? dw / 16 : 0;
+    const int drp = drt % P.run_tiles == 0 ? drt + P.run_tiles - 1 : drt - 1;
+
+    for (long base = lo + (long)p0 * kR32Rows; base < hi; base += (long)P.epar * kR32Rows) {
+        const int nr = (int)(hi - base < kR32Rows ? hi - base : kR32Rows);
+        if (tid < kR32Rows) {
+            int ok = 0;
+            long t = 0;
+            if (tid < nr) {
+                const int32_t flat = P.sorted[base + tid];
+                if (flat >= 0) {
+                    t = P.a_sorted ? base + tid : (long)flat / P.top_k;
+                    ok = t < P.AR;
+                    if (!ok) t = 0;
+                }
+            }
+            sval[tid] = ok;
+            stk[tid] = (int)t;
+        }
+        __syncthreads();
+
+        bool on[2];
+        int tko[2];
+        bool any = false;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            on[i] = sval[tr + 16 * i] != 0;
+            tko[i] = stk[tr + 16 * i];
+            any = any || on[i];
+        }
+        const int sr = tid >> 3, sw = (tid & 7) * 4;
+        const bool son = sval[sr] != 0;
+        const int8_t* srow = P.a + (long)stk[sr] * P.a_ld;
+
+        float acc[2][8];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+
+        /* The next block's weight words and activation words are loaded into registers before
+         * this block's dot products, so their latency hides behind the compute (at two workgroups
+         * a CU nothing else does). Same values, same order: bit-identical. */
+        uint32_t own[2 * B], up[2 * B], av[4];
+        auto load_kb = [&](int kb) {
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                av[w] = son ? *(const uint32_t*)(srow + kb * 128 + (sw + w) * 4) : 0u;
+            if (dw >= 0) {
+                const uint32_t* po =
+                    (const uint32_t*)(W + ((size_t)drt * nkb + kb) * ub + lane * seg);
+                const uint32_t* pu =
+                    (const uint32_t*)(W + ((size_t)drp * nkb + kb) * ub + lane * seg);
+#pragma unroll
+                for (uint32_t d = 0; d < 2 * B; ++d) { own[d] = po[d]; up[d] = pu[d]; }
+            }
+        };
+        load_kb(0);
+        for (int kb = 0; kb < nkb; ++kb) {
+#pragma unroll
+            for (int w = 0; w < 4; ++w) sA[sr][sw + w] = av[w];
+            if (dw >= 0) {
+                unit_words_padded<B, L>(own, up, A, Bc, &sB[grp * 16][lane], Rows16{});
+            } else {
+#pragma unroll
+                for (int q = 0; q < 16; ++q) sB[grp * 16 + q][lane] = 0u;
+            }
+            __syncthreads();
+            if (kb + 1 < nkb) load_kb(kb + 1);
+
+            if (any) {
+                /* Only the pass's live row slots: rows tr + 16 i past nr are never stored. */
+                const float f_kb = cf[kb];
+                if (nr <= 16)
+                    expert_r32_dot<1>(sA, sB, tr, tc, on, tko, P, kb, f_kb, acc);
+                else
+                    expert_r32_dot<2>(sA, sB, tr, tc, on, tko, P, kb, f_kb, acc);
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = ncol0 + 16 * j + tc;
+            if (col >= P.N) continue;
+            const int wr = tile_row(j);
+            const float r = wr >= 0 ? rs[wr + tc] : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int rr = tr + 16 * i;
+                if (rr < nr)
+                    P.y[(base + rr) * P.y_ld + col] =
+                        on[i] && wr >= 0 ? gen_f2bf(__fmul_rn(acc[i][j], r)) : (uint16_t)0;
+            }
+        }
+        __syncthreads();   /* stk / sval are rewritten by the next pass */
+    }
+}
+
 /* RADIANCE_MOE_EXPERT_H64=2|3 (off by default): moe_iqr_expert_kernel's work with K staged 64
  * values a step instead of 128, so a workgroup's LDS is 13.6 KiB instead of 26.1 and three fit a
  * CU (the value is the waves a SIMD the kernel is compiled for: 3 lets three workgroups a CU run,
@@ -1811,6 +2012,7 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
         grid2 = dim3((unsigned)(n_expert * P.epar), grid.y);   /* no zeroing workgroups */
     }
     const int h64 = moe_expert_h64();
+    const bool r32 = moe_expert_r32_on();
 #define GEN_MOEIQR_CASE(b_, l_)                                                                    \
     else if (fm.bits == b_ && fm.L == l_) {                                                       \
         if (q1v == 1) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert1w128_kernel<b_, l_>), grid1, block, st, P1); \
@@ -1823,7 +2025,8 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
         else if (tiled) GEN_KLAUNCH(GEN_KNAME(moe_iqr_tiled_kernel<b_, l_>), grid, block, st, P); \
         else if (grouped) GEN_KLAUNCH(GEN_KNAME(moe_iqr_grouped_kernel<b_, l_>), grid, block, st, P); \
         else GEN_KLAUNCH(GEN_KNAME(moe_iqr_kernel<b_, l_, 1>), grid, block, st, P);               \
-        if (split && h64 == 3) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_h64w3_kernel<b_, l_>), grid2, block2, st, P2); \
+        if (split && r32) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_r32_kernel<b_, l_>), grid2, block2, st, P2); \
+        else if (split && h64 == 3) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_h64w3_kernel<b_, l_>), grid2, block2, st, P2); \
         else if (split && h64 == 2) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_h64w2_kernel<b_, l_>), grid2, block2, st, P2); \
         else if (split) GEN_KLAUNCH(GEN_KNAME(moe_iqr_expert_kernel<b_, l_>), grid2, block2, st, P2); \
     }
