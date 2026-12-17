@@ -22,7 +22,9 @@
 #include "engine_priv.h"
 #include "device/device.h"
 
+#include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 namespace rad {
 
@@ -53,6 +55,43 @@ int pp_timing() {
         return e && e[0] ? std::atoi(e) : 0;
     }();
     return lv;
+}
+
+/* RADIANCE_PP_CARRY_HASH=1: a debugging aid for a wrong answer that depends on the stage count.
+ * Every stage logs a hash of its carry as it takes a pass in (after the hand-off copy, before its
+ * layers) and as it leaves it (after its layers), a line a (step, stage, micro-batch). Stage s's
+ * "out" and stage s + 1's "in" for the same pass hold the same rows, so two hashes that differ
+ * name a hand-off that lost them; and against a second run of the same prompt, the first line
+ * that differs names the stage whose layers gave another answer from the same rows. Each hash
+ * copies the carry to the host and waits for the stage's stream, so the run is slower and its
+ * timing is not the engine's. */
+bool pp_carry_hash() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_PP_CARRY_HASH");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+void carry_hash_log(const void* carry, int64_t bytes, RadStream s, const char* what, int step,
+                    int stage, int mb, int64_t rows) {
+    static thread_local std::vector<uint64_t> host;
+    if (!carry || bytes <= 0) return;
+    host.assign((size_t)((bytes + 7) / 8), 0);
+    if (rad_memcpy_async(host.data(), carry, bytes, s) < 0 || rad_stream_sync(s) < 0) {
+        RAD_WARN("pp hash: step %d stage %d micro-batch %d %s: the carry could not be read", step,
+                 stage, mb, what);
+        return;
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ull, nz = 0;
+    for (const uint64_t w : host) {
+        h = (h ^ w) * 0xff51afd7ed558ccdull;
+        h = (h << 29) | (h >> 35);
+        nz += w != 0;
+    }
+    RAD_INFO("pp hash: step %d stage %d micro-batch %d %s %016llx (%lld rows, %lld bytes, %llu "
+             "non-zero words)", step, stage, mb, what, (unsigned long long)h, (long long)rows,
+             (long long)bytes, (unsigned long long)nz);
 }
 
 }  /* namespace */
@@ -388,11 +427,15 @@ int Engine::stage_micro(Rank& r, const RadBatch* b, int n_mb) {
             if (rc >= 0) rc = rad_event_wait(s, out->xin[p]);
         }
         if (tm) tc = rad_mono_ns();
+        if (rc >= 0 && in && pp_carry_hash())
+            carry_hash_log(r.carry, rb, s, "in ", b->step, st, m, x.n_tok);
         if (rc >= 0) {
             rc = r.ctx.run_step(&x);
             if (rc < 0) RAD_ERR("rank %d step %d micro-batch %d: %s", r.index, b->step, m,
                                 r.ctx.step_error());
         }
+        if (rc >= 0 && pp_carry_hash())
+            carry_hash_log(r.carry, rb, s, "out", b->step, st, m, x.n_tok);
         if (tm) td = rad_mono_ns();
         if (out) {
             if (rc >= 0) rc = rad_memcpy_async(out->xbuf[p], r.carry, rb, s);
@@ -424,7 +467,13 @@ int Engine::stage_run(Rank& r, const RadBatch* b) {
         s = stage_micro(r, b, n_mb);
     } else {
         int hs = stage_enter(r, b);
+        const bool hash = pp_carry_hash() && stages_.size() > 1 && b->phase == RAD_PHASE_PREFILL;
+        const int64_t hb = (int64_t)b->n_tok * r.carry_row_bytes;
+        if (hs >= 0 && hash && r.stage > 0)
+            carry_hash_log(r.carry, hb, r.ctx.stream(), "in ", b->step, r.stage, -1, b->n_tok);
         s = hs >= 0 ? r.ctx.run_step(b) : hs;
+        if (s >= 0 && hash)
+            carry_hash_log(r.carry, hb, r.ctx.stream(), "out", b->step, r.stage, -1, b->n_tok);
         hs = stage_leave(r, b);
         if (s >= 0 && hs < 0) s = hs;
     }
