@@ -60,6 +60,7 @@ struct Ml5Mtp {
         bool       shortcut_moe = true; /* Nano true; Flash 422B false */
         bool       calib = false;
         bool       coupled = false;
+        bool       weights_only = false; /* rad-convert beside another drafter: declare, do not register */
         /* Selection view of the trunk head and this rank's shortlist ids when coupled with
          * --draft-vocab (empty = full vocabulary). */
         const char* head_src = nullptr;
@@ -88,6 +89,7 @@ struct Ml5Mtp {
     rad_buf    sl_logits = 0, sl_ids = 0;
     mutable bool sl_uploaded = false;
     LinearQ eh{};
+    LinTap  dh_tap;   /* the draft head's input, recorded while serving (rad_linear.h) */
     DraftHeadQ2 dhead{};
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh_ag = 0;
     rad_op op_en_q = 0, op_en_ar = 0, op_en_ar_q = 0, op_hn_q = 0;
@@ -402,6 +404,7 @@ struct Ml5Mtp {
             if (!op_final || !op_norm) return RAD_E_INVAL;
             if (fuse_sdsa_ar) RAD_ARCH_TRY(rad_op_reads(b, op_final, RAD_BUFS(x0)));
         }
+        RAD_ARCH_TRY(dh_tap.declare(b, nm, T, "draft_head", E, { "mtp.draft_head" }, hidden));
         q2 = w.dq && w.ds && w.dsum && w.dlog && w.didx && w.dval;
         for (int i = 0; i < RAD_MTP_COUPLE_MAX_ROUNDS; ++i) op_couple[i] = 0;
         if (q2) {
@@ -491,6 +494,7 @@ struct Ml5Mtp {
             dd.proposal = w.didx;
             dd.proposal_pitch = kDraftTopR;
         }
+        if (w.weights_only) return RAD_OK;
         return rad_declare_drafter(b, &dd);
     }
 
@@ -630,6 +634,7 @@ struct Ml5Mtp {
             RAD_ISSUE_N(c, op_final, L, brows(w.branch, L), brows(res, L), brows(tmp, L));
             RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(hidden, L));
         }
+        dh_tap.step(c, L, brows(hidden, L));
         if (q2) {
             const bool sl = sl_head != 0;
             dhead.step_logits(c, L, hidden, w.dq, w.ds, w.dsum, sl ? sl_logits : w.dlog,

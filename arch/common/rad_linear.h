@@ -29,6 +29,7 @@
 #include "rad_ggml.h"
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace rad {
@@ -1132,7 +1133,76 @@ struct RowParts {
 };
 
 /* ================================================================== one block-scaled linear */
+/* ================================================== the linear tap (RADIANCE_CALIB_LINEARS_DIR)
+ * One linear input's Gram, bf16 rows or int8 codes with a scale per (row, 128), summed in PERSIST
+ * memory and written once `goal` rows are in, as calib_write() files under each stem: the GPTQ
+ * Hessians of the dense linears, beside the experts' own taps. LinearQ taps every plain bf16 weight
+ * whose layer calib_layer_on() selects; blocks with ops of their own declare one per input. */
+inline const char* calib_linears_dir() {
+    static const char* d = std::getenv("RADIANCE_CALIB_LINEARS_DIR");
+    return d && *d ? d : nullptr;
+}
+struct LinTap {
+    rad_buf h = 0;
+    rad_op  op = 0;
+    int64_t K = 0;
+    uint32_t domain = 0;
+    int     rank_off = 0;                    /* the converter sums the files of every rank */
+    std::vector<std::string> stems;
+    mutable long long rows = 0;
+    mutable bool zeroed = false, done = false;
+
+    int declare(RadBuilder* b, Names& nm, int64_t max_tok, const char* tag, int64_t k,
+                std::vector<std::string> names, rad_buf x, rad_buf s8 = 0, uint32_t dom = 0) {
+        if (!calib_linears_dir()) return RAD_OK;
+        K = k;
+        domain = dom;
+        stems = std::move(names);
+        rows = 0;
+        zeroed = done = false;
+        h = decl_b(b, nm.f("%s.lgram", tag), RAD_F32, { k, k }, RAD_BUF_PERSIST);
+        if (!h) return RAD_E_INVAL;
+        const RadParam ps[] = { RAD_RANGE("M", 1, max_tok), RAD_INT("n", k),
+                                RAD_INT("group", RAD_SCALE_GROUP),
+                                RAD_STR("dtype", s8 ? "i8a8" : "bf16") };
+        const rad_op o = rad_decl_op(b, "gram_accum", ps, 4, nullptr, 0);
+        op = s8 ? rw(b, o, { x, s8, h }, { h }) : rw(b, o, { x, h }, { h });
+        return op ? RAD_OK : RAD_E_INVAL;
+    }
+    void step(RadCtx* c, int64_t n, RadOperand x, RadOperand s8 = RAD_NONE) const {
+        if (!op || done || n <= 0) return;
+        if (!zeroed) {
+            if (rad_memset_async(rad_buf_ptr(c, h), 0, K * K * 4, rad_stream(c)) < 0) {
+                rad_step_fail(c, "calibration: zeroing a linear's Gram failed");
+                return;
+            }
+            zeroed = true;
+        }
+        RAD_ISSUE_N(c, op, n, x, s8, brows(h, K));
+        rows += n;
+        if (rows < calib_target()) return;
+        done = true;
+        std::vector<float> host((size_t)(K * K));
+        bool ok = rad_memcpy_async(host.data(), rad_buf_ptr(c, h), K * K * 4, rad_stream(c)) >= 0 &&
+                  rad_stream_sync(rad_stream(c)) >= 0;
+        for (const std::string& st : stems)
+            ok = ok && calib_write_host_to(calib_linears_dir(), host.data(), K, rows, st.c_str(),
+                                           domain, rad_rank(c) + rank_off);
+        if (!ok) rad_step_fail(c, "calibration: writing a linear's Gram failed");
+    }
+};
+/* Whether the linear `name` ("blk.7.gdp_in", "mtp.eh_proj") taps: calib_layer_on() for a trunk
+ * block, always otherwise. */
+inline bool calib_linear_on(const char* name) {
+    if (!calib_linears_dir()) return false;
+    /* RADIANCE_CALIB_ONLY: only the linears whose name holds this text. */
+    static const char* only = std::getenv("RADIANCE_CALIB_ONLY");
+    if (only && *only && !std::strstr(name, only)) return false;
+    return std::strncmp(name, "blk.", 4) != 0 || calib_layer_on(std::atoi(name + 4));
+}
+
 struct LinearQ {
+    LinTap     ltap;
     rad_weight w = 0, ws = 0;
     rad_op     op = 0;
     int64_t    N = 0, K = 0;
@@ -1794,7 +1864,14 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
                               RAD_INT("N", N), RAD_INT("K", K), RAD_STR("dtype", g.dtype)),
                    RAD_WEIGHTS(w)),
                { a.x }, { y });
-        return op ? RAD_OK : RAD_E_INVAL;
+        if (!op) return RAD_E_INVAL;
+        const std::string stem = nm.f("%s", base);
+        if (calib_linear_on(stem.c_str())) {
+            const bool part = shard == RAD_SHARD_COL && g.world > 1;
+            RAD_ARCH_TRY(ltap.declare(b, nm, max_rows > 0 ? max_rows : g.max_tok, base, K,
+                                      { part ? stem + ".part" : stem }, a.x));
+        }
+        return RAD_OK;
     }
 
     if (known && linear_is_row_i8(enc)) {
@@ -2153,6 +2230,7 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
         return;
     }
     if (bf16 || ggml) {
+        ltap.step(c, rows, in_slice(a.x, 1));   /* before the GEMM: y may share a.x */
         RAD_ISSUE_N(c, op, rows, in_slice(a.x, 1), RAD_W(w), brow_slice(y, yr, rows, N));
         return;
     }
