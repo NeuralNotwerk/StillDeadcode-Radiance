@@ -70,6 +70,11 @@ enum Kind { kMamba, kMoe, kAttn };
 struct Shape {
     int64_t n_embd = 0, n_layer = 0, heads = 0, head_dim = 0, state = 0, groups = 0, conv = 0,
             latent = 0, ff_shared = 0;
+    /* The routed arm's input width: the latent, or the hidden state where the release has none
+     * (Nemotron-3 Nano / Cascade-3 30B). */
+    int64_t moe_width() const { return latent > 0 ? latent : n_embd; }
+    /* RMSNormGated's group: one Mamba group's share of the inner width (Bolt 1024, Nano 512). */
+    int64_t norm_group() const { return groups > 0 ? heads * head_dim / groups : 0; }
     double route_scale = 1;
     std::vector<Kind> kind;
     std::vector<int64_t> experts, ff, top_k;   /* per layer; 0 off the routed layers */
@@ -115,7 +120,7 @@ struct Mamba {
     rad_op op_conv = 0, op_prefill = 0, op_verify = 0, op_gate = 0, op_norm = 0, op_gain = 0,
            op_ar = 0;
 
-    static constexpr int64_t kNormGroup = 1024;
+    int64_t norm_group = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& s, int l,
                 const Wire& wire, const char* pre, rad_kvgroup st, rad_kvgroup cv) {
@@ -130,6 +135,7 @@ struct Mamba {
         G = s.groups / g.world;
         W = H * P;
         GN = G * N;
+        norm_group = s.norm_group();
         const int64_t Wa = s.heads * s.head_dim, GNa = s.groups * s.state;
         const auto grp = grp_layer(l);
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, st));
@@ -205,8 +211,8 @@ struct Mamba {
                      { w.z, w.y }, { w.core_out.x });
         op_norm = rw(b,
                      RAD_OP(b, "rmsnorm",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * (W / kNormGroup)),
-                                       RAD_INT("n", kNormGroup), RAD_F64("eps", g.eps),
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * (W / norm_group)),
+                                       RAD_INT("n", norm_group), RAD_F64("eps", g.eps),
                                        RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
                      { w.core_out.x }, { w.core_out.x });
@@ -261,7 +267,7 @@ struct Mamba {
                         init, brows(w.y, rows));
         }
         RAD_ISSUE_N(c, op_gate, T, brows(w.z, T), brows(w.y, T), brows(w.core_out.x, T));
-        RAD_ISSUE_N(c, op_norm, T * (W / kNormGroup), brows(w.core_out.x, T), RAD_NONE,
+        RAD_ISSUE_N(c, op_norm, T * (W / norm_group), brows(w.core_out.x, T), RAD_NONE,
                     brows(w.core_out.x, T));
         RAD_ISSUE_N(c, op_gain, T, brows(w.core_out.x, T), RAD_W(gain), brows(w.core_out.x, T));
         out_quant.step(c, T);
@@ -288,6 +294,21 @@ struct LatentMoe {
     GateQuant sh_act{};
     MoeQ moe{};
     rad_op op_join = 0, op_ar = 0;
+    bool has_latent = true;
+
+    int shared_up(RadBuilder* b, Names& nm, int l, const char* pre, RadWeightGroup grp,
+                  int64_t sh_lo, int64_t sh_hi, int64_t sh_w) {
+        if (!sh_down.mapped)   /* the model probes it first, for the shared expert's slice */
+            RAD_ARCH_TRY(sh_down.probe(b, nm, g, nm.f("blk.%d.ffn_down_shexp", l),
+                                       { nm.ckpt("%s.shared_experts.down_proj.weight", pre) }));
+        /* A down projection that reads the bf16 plane (an int8 one quantises it itself) takes the
+         * product alone, without codes no op would read. */
+        sh_act.silu_only = sh_down.reads_x;
+        return sh_up.declare(b, nm, g, nm.f("blk.%d.ffn_up_shexp", l), sh_w, g.n_embd,
+                             RAD_SHARD_ROW, grp,
+                             { nm.ckpt("%s.shared_experts.up_proj.weight", pre) }, w.h, w.sup, 0,
+                             {}, sh_lo, sh_hi);
+    }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& s, int l,
                 const Wire& wire, const char* pre, MoeQ::Src& ms, int64_t sh_lo, int64_t sh_hi,
@@ -295,41 +316,44 @@ struct LatentMoe {
         g = geom;
         w = wire;
         const auto grp = grp_layer(l);
-        RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, g.n_embd,
-                                 RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.h, w.lat.x));
-        /* The routed arm reads the latent's E4M3 codes unless its experts are bf16 or
-         * llama.cpp's blocks (both read the bf16 plane) or rotated (rotated ones read the int8
-         * copy MoeQ writes, `hr`). */
-        if (!ms.cfg.expert_bf16 && !ms.cfg.expert_ggml && !ms.cfg.expert_rot)
-            RAD_ARCH_TRY(lat_in.declare(b, g, w.lat, s.latent));
+        has_latent = s.latent > 0;
+        /* Without a latent MoeQ reads the normed hidden state and gathers over it, so the shared
+         * expert's up projection, which reads the same plane, is declared and issued first. */
+        if (!has_latent) {
+            if (sh_w <= 0) return RAD_E_UNSUPPORTED;
+            RAD_ARCH_TRY(shared_up(b, nm, l, pre, grp, sh_lo, sh_hi, sh_w));
+        }
+        if (has_latent) {
+            RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, g.n_embd,
+                                     RAD_SHARD_NONE, grp,
+                                     { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.h, w.lat.x));
+            /* The routed arm reads the latent's E4M3 codes unless its experts are bf16 or
+             * llama.cpp's blocks (both read the bf16 plane) or rotated (rotated ones read the int8
+             * copy MoeQ writes, `hr`). */
+            if (!ms.cfg.expert_bf16 && !ms.cfg.expert_ggml && !ms.cfg.expert_rot)
+                RAD_ARCH_TRY(lat_in.declare(b, g, w.lat, s.latent));
+        }
         Geom ge = g;
-        ge.n_embd = s.latent;
+        ge.n_embd = s.moe_width();
         ge.n_ff_all = s.ff[(size_t)l];
         MoeQ::Wire mw = w.moe;
-        mw.h = w.lat;
-        mw.route = w.h.x;
+        mw.h = has_latent ? w.lat : w.h;
+        if (has_latent) mw.route = w.h.x;
         RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
-        const char* f2 = nm.f("blk.%d.ffn_latent_out", l);
-        RAD_ARCH_TRY(fc2.probe(b, nm, g, f2, { nm.ckpt("%s.fc2_latent_proj.weight", pre) }));
-        if (!fc2.reads_x) RAD_ARCH_TRY(lat_out.declare(b, g, w.lat, s.latent));
-        RAD_ARCH_TRY(fc2.declare(b, nm, g, f2, g.n_embd, s.latent, RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.fc2_latent_proj.weight", pre) }, w.lat, w.routed));
-        /* The shared expert over the hidden state, this rank's slice of its 5376 columns. */
+        if (has_latent) {
+            const char* f2 = nm.f("blk.%d.ffn_latent_out", l);
+            RAD_ARCH_TRY(fc2.probe(b, nm, g, f2, { nm.ckpt("%s.fc2_latent_proj.weight", pre) }));
+            if (!fc2.reads_x) RAD_ARCH_TRY(lat_out.declare(b, g, w.lat, s.latent));
+            RAD_ARCH_TRY(fc2.declare(b, nm, g, f2, g.n_embd, s.latent, RAD_SHARD_NONE, grp,
+                                     { nm.ckpt("%s.fc2_latent_proj.weight", pre) }, w.lat,
+                                     w.routed));
+        }
+        /* The shared expert over the hidden state, this rank's slice of its columns. */
         if (sh_w > 0) {
-            const char* dn = nm.f("blk.%d.ffn_down_shexp", l);
-            if (!sh_down.mapped)   /* the model probes it first, for the shared expert's slice */
-                RAD_ARCH_TRY(sh_down.probe(b, nm, g, dn,
-                                           { nm.ckpt("%s.shared_experts.down_proj.weight", pre) }));
-            RAD_ARCH_TRY(sh_up.declare(b, nm, g, nm.f("blk.%d.ffn_up_shexp", l), sh_w, g.n_embd,
-                                       RAD_SHARD_ROW, grp,
-                                       { nm.ckpt("%s.shared_experts.up_proj.weight", pre) }, w.h,
-                                       w.sup, 0, {}, sh_lo, sh_hi));
-            /* A down projection that reads the bf16 plane (an int8 one quantises it itself) takes
-             * the product alone, without codes no op would read. */
-            sh_act.silu_only = sh_down.reads_x;
+            if (has_latent) RAD_ARCH_TRY(shared_up(b, nm, l, pre, grp, sh_lo, sh_hi, sh_w));
             RAD_ARCH_TRY(sh_act.declare(b, g, w.sup, w.sff, sh_w, "relu2", 0, true, false));
-            RAD_ARCH_TRY(sh_down.declare(b, nm, g, dn, g.n_embd, sh_w, RAD_SHARD_COL, grp,
+            RAD_ARCH_TRY(sh_down.declare(b, nm, g, nm.f("blk.%d.ffn_down_shexp", l), g.n_embd,
+                                         sh_w, RAD_SHARD_COL, grp,
                                          { nm.ckpt("%s.shared_experts.down_proj.weight", pre) },
                                          w.sff, w.sout, 0, {}, sh_lo, sh_hi));
             op_join = rw(b,
@@ -337,7 +361,7 @@ struct LatentMoe {
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                            RAD_STR("dtype", g.dtype)),
                                 RAD_NOWEIGHTS),
-                         { w.routed, w.sout }, { w.routed });
+                         { has_latent ? w.routed : w.h.x, w.sout }, { w.routed });
             if (!op_join) return RAD_E_INVAL;
         }
         op_ar = reduce(b, g, w.routed);
@@ -345,16 +369,23 @@ struct LatentMoe {
     }
     void step(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;
-        fc1.step(c, w.h, w.lat.x, T);
-        lat_in.step(c, T);
-        moe.step(c, batch);
-        lat_out.step(c, T);
-        fc2.step(c, w.lat, w.routed, T);
-        if (op_join) {
+        if (has_latent) {
+            fc1.step(c, w.h, w.lat.x, T);
+            lat_in.step(c, T);
+        } else {
             sh_up.step(c, w.h, w.sup, T);
+        }
+        moe.step(c, batch);
+        if (has_latent) {
+            lat_out.step(c, T);
+            fc2.step(c, w.lat, w.routed, T);
+        }
+        if (op_join) {
+            if (has_latent) sh_up.step(c, w.h, w.sup, T);
             sh_act.step(c, w.sup, T);
             sh_down.step(c, w.sff, w.sout, T);
-            RAD_ISSUE_N(c, op_join, T, brows(w.routed, T), brows(w.sout, T), brows(w.routed, T));
+            RAD_ISSUE_N(c, op_join, T, brows(has_latent ? w.routed : w.h.x, T), brows(w.sout, T),
+                        brows(w.routed, T));
         }
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.routed, T), RAD_NONE);
     }
@@ -410,6 +441,7 @@ struct Model {
     rad_op   op_tap = 0;
     bool     have_df = false;
     rad_kvgroup kv_draft = 0;
+    bool     df2 = false;   /* the drafter is a plain DFlash2 (its own selector), not LiLiCorr */
     Dflash2  df{};
     Dflash2::Wire dfw{};
     LiliCorr lili{};
@@ -478,9 +510,8 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
           kinds_ok && (int64_t)s.kind.size() == s.n_layer },
         { "Mamba-2 heads of 64 in groups that divide them",
           s.head_dim == 64 && s.heads > 0 && s.groups > 0 && s.heads % s.groups == 0 },
-        { "a Mamba-2 inner width of whole 1024-wide norm groups",
-          (s.heads * s.head_dim) % (s.groups * Mamba::kNormGroup) == 0 ||
-              (s.heads * s.head_dim) == s.groups * Mamba::kNormGroup },
+        { "a Mamba-2 inner width of whole 128-column norm groups",
+          s.norm_group() > 0 && s.norm_group() % RAD_SCALE_GROUP == 0 },
         { "a state of 128", s.state == 128 },
         { "a 4-tap convolution with bias", s.conv == 4 && cfg(meta, "use_conv_bias", 0) != 0 },
         { "no in_proj or out_proj bias", cfg(meta, "mamba_proj_bias", 0) == 0 &&
@@ -490,8 +521,8 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
           !std::strcmp(rad_meta_gets(meta, "mamba_hidden_act", "silu"), "silu") },
         { "relu2 experts", !std::strcmp(act, "relu2") },
         { "routed layers with experts, width and top-k", moe_ok },
-        { "a latent of whole 128-column blocks",
-          s.latent > 0 && s.latent % RAD_SCALE_GROUP == 0 },
+        { "a latent (or, without one, a hidden state) of whole 128-column blocks",
+          s.latent >= 0 && s.moe_width() > 0 && s.moe_width() % RAD_SCALE_GROUP == 0 },
         { "one shared expert of whole 128-column blocks",
           cfg(meta, "n_shared_experts", 0) == 1 && s.ff_shared % RAD_SCALE_GROUP == 0 },
         { "sigmoid scoring",
@@ -573,7 +604,7 @@ static int moe_buffers(RadBuilder* b, Model& m, const std::vector<MoeQ::Src>& ms
     auto& g = m.g;
     auto& s = m.s;
     auto& nm = m.nm;
-    const int64_t T = g.max_tok, E = g.n_embd, L = s.latent;
+    const int64_t T = g.max_tok, E = g.n_embd, L = s.moe_width();
     auto bf = [&](const char* n, std::initializer_list<int64_t> shape) {
         return decl_b(b, nm.f("%s", n), RAD_BF16, shape);
     };
@@ -582,8 +613,10 @@ static int moe_buffers(RadBuilder* b, Model& m, const std::vector<MoeQ::Src>& ms
     /* The latent keeps its E4M3 pair on an int8 trunk too: MoeQ takes it as a prepared input
      * and checks that it carries codes, also where rotated experts read their own copy `hr`
      * and lat_in writes none. */
-    ew.lat.x = bf("latent", { T, L });
-    RAD_ARCH_TRY(ew.lat.declare_qs(b, nm, g, "latent", L, 0, m.trunk_i8, true, m.trunk_g8));
+    if (s.latent > 0) {
+        ew.lat.x = bf("latent", { T, L });
+        RAD_ARCH_TRY(ew.lat.declare_qs(b, nm, g, "latent", L, 0, m.trunk_i8, true, m.trunk_g8));
+    }
     ew.routed = m.y;
     if (sh_w > 0) {
         ew.sup = bf("shared_up", { T, sh_w });
@@ -640,6 +673,27 @@ static int moe_buffers(RadBuilder* b, Model& m, const std::vector<MoeQ::Src>& ms
             return RAD_E_INVAL;
         m.classes[key] = w;
     }
+    return RAD_OK;
+}
+
+/* A plain DFlash2 drafter (Cascade-3's): the shared block with its own candidate selector, over the
+ * same trunk taps. The bf16 head reranks its candidates. */
+static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
+                           Model& m, int base_layer) {
+    Dflash2MetaOpts o{};
+    o.log_prefix   = "radiance: nemotronh";
+    o.ck_head      = "language_model.lm_head.weight";
+    o.base_layer   = base_layer;
+    o.n_taps       = m.n_taps;
+    o.src_buf      = m.dfsrc;
+    o.tok_embd     = m.token;
+    o.head_w       = m.head_type ? 0 : m.head;
+    o.rerank_bf16  = true;
+    o.kv_repl_ok   = true;
+    o.check_embd   = true;
+    o.allow_couple = true;
+    RAD_ARCH_TRY(declare_dflash2_from_meta(b, m.nm, meta, ctx, m.g, o, &m.df, &m.dfw, &m.kv_draft));
+    m.have_df = m.df2 = true;
     return RAD_OK;
 }
 
@@ -845,7 +899,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "2 or 4 ranks\n", world);
         return RAD_E_UNSUPPORTED;
     }
-    if (s.heads % world || s.groups % world || (s.heads / world * s.head_dim) % Mamba::kNormGroup) {
+    if (s.heads % world || s.groups % world || (s.heads / world * s.head_dim) % s.norm_group()) {
         fprintf(stderr, "radiance: nemotronh: %lld Mamba heads in %lld groups do not split over %d "
                         "ranks in whole groups of the gated norm\n",
                 (long long)s.heads, (long long)s.groups, world);
@@ -874,7 +928,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         c.route_scale = s.route_scale;
         c.norm_topk = cfg(meta, "norm_topk_prob", 1) != 0;
         c.ungated = 1;
-        c.router_k = g.n_embd;
+        c.router_k = s.latent > 0 ? g.n_embd : 0;   /* 0: the router reads the experts' input */
         c.no_reduce = 1;
         c.rows = g.max_tok;
         /* RADIANCE_CALIB_LAYERS splits the calibration over runs (calib_layer_on). */
@@ -883,6 +937,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int64_t eb = ff / RAD_SCALE_GROUP;
         if (eb % world == 0) {
             c.n_ff_exp = ff / world;
+        } else if (world == 2) {
+            /* An odd block count (Cascade-3's 15): two slices a rank, swapped by expert parity. */
+            for (int q = 0; q < 2; ++q) {
+                int64_t lo, hi;
+                slice_of(eb, world, g.rank, q, &lo, &hi);
+                c.ff_lo[q] = lo * RAD_SCALE_GROUP;
+                c.ff_hi[q] = hi * RAD_SCALE_GROUP;
+            }
+            c.n_ff_exp = std::max(c.ff_hi[0] - c.ff_lo[0], c.ff_hi[1] - c.ff_lo[1]);
         } else if (world == 4) {
             int64_t widest = 0;
             for (int q = 0; q < 4; ++q) {
@@ -917,6 +980,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             c.expert_base = (int64_t)g.rank * per;
             c.n_ff_exp = s.ff[(size_t)l];
             for (int q = 0; q < 4; ++q) c.ff_lo4[q] = c.ff_hi4[q] = 0;
+            for (int q = 0; q < 2; ++q) c.ff_lo[q] = c.ff_hi[q] = 0;
         }
     /* Whether the trunk is int8, from the first Mamba block's out projection, before the
      * activations are declared: an int8 linear reads an int8 pair its input must hold. The probe
@@ -1032,12 +1096,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * output of that block), copied into its column slice of `dfsrc` by `cast`. */
     if (ctx->max_spec > 0) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
-        if (da && std::strstr(da, "LiLiCorr")) {
+        const bool df2 = da && std::strstr(da, "DFlash2");
+        if (da && (df2 || std::strstr(da, "LiLiCorr"))) {
             m.n_taps = parse_layer_ids(
                 rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr), s.n_layer,
                 m.tap_layer, Model::MAX_TAPS);
             if (m.n_taps <= 0) {
-                fprintf(stderr, "radiance: nemotronh: the LiLiCorr drafter names no trunk layer "
+                fprintf(stderr, "radiance: nemotronh: the drafter names no trunk layer "
                                 "this model has (dflash_config.target_layer_ids)\n");
                 return RAD_E_UNSUPPORTED;
             }
@@ -1117,7 +1182,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                       RAD_WEIGHTS(m.head)),
                { m.logit_input }, { m.logits });
     if (!m.embed || !m.norm || !m.gather || !m.head_op) return RAD_E_INVAL;
-    if (m.n_taps > 0) RAD_ARCH_TRY(declare_lilicorr(b, meta, ctx, m, (int)s.n_layer));
+    if (m.n_taps > 0) {
+        const char* da = rad_meta_gets(meta, "draft.architectures", "");
+        if (da && std::strstr(da, "DFlash2"))
+            RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)s.n_layer));
+        else
+            RAD_ARCH_TRY(declare_lilicorr(b, meta, ctx, m, (int)s.n_layer));
+    }
     int64_t n_m = 0, n_e = 0, n_a = 0;
     for (Kind k : s.kind) (k == kMamba ? n_m : k == kMoe ? n_e : n_a) += 1;
     rad_note(b,
@@ -1185,7 +1256,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
                              "carries none, or the deployment does not speculate)");
             return;
         }
-        if (batch->draft_pass > 0) {
+        if (batch->draft_pass > 0 && m.df2) {
+            m.df.step(c, batch);
+        } else if (batch->draft_pass > 0) {
             const int64_t n = batch->n_seq, S = n * m.lili.cfg.steps, E = m.g.n_embd;
             m.df.step(c, batch);
             /* Before the correlator: `selh` is dead after its last read there, and the arena may
@@ -1237,7 +1310,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->shape_probe_ok = 1;
     /* LiLiCorr proposes exactly its trained block less the anchor. */
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
-    if (da && std::strstr(da, "LiLiCorr")) {
+    if (da && (std::strstr(da, "LiLiCorr") || std::strstr(da, "DFlash2"))) {
         const long long bs = rad_meta_geti(
             meta, "draft.block_size", rad_meta_geti(meta, "draft.dflash_config.block_size", 8));
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
