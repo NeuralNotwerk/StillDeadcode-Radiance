@@ -3671,6 +3671,9 @@ void Engine::arena_tick(uint64_t now_ns) {
  * The scheduler's lock covers only the bookkeeping (planning and reporting touch rank 0's
  * manager, the prefix cache and the index an HTTP cancel changes). Issuing and polling touch none
  * of that, and a transfer's records stay pending while it is out. */
+/* What one tick copies to the shared prefix cache: about ten milliseconds of summing and
+ * copying, a few thousand tokens of context. */
+
 void Engine::tier_tick() {
     Rank& lead = *ranks_[0];
     if (!pump_ || !lead.tierx.enabled()) {
@@ -3878,6 +3881,15 @@ void Engine::tier_tick() {
         }
     }
 
+    /* ---- what landed is offered to the model's other engines -------------------------------- */
+    /* A bounded slice a tick, since the sums and copies run on this thread: a long prompt's
+     * export spreads over the steps that follow its publish. */
+    if (lead.prefix.shared_export_waiting()) {
+        const auto lk = sched_.hold();
+        (void)lead.prefix.shared_export_step(cfg_.prefix_cache_shared_export_mib << 20,
+                                             ck_store_.mem_arena());
+    }
+
     /* ---- what is not live leaves VRAM -------------------------------------------------------- */
     /* Release an entry once its host copy has landed, if the expert slab can use the blocks; a
      * later turn restores it with a copy. Otherwise (no lending, or the loan already covers every
@@ -4001,6 +4013,45 @@ static void note_prefix_file(const char* did, const std::string& path,
              "%s in %.1f s (%s)", did, (long long)st.entries, (long long)(st.entries * block),
              (long long)st.snapshots, (long long)st.sessions, humanb(st.bytes).c_str(),
              (double)(rad_mono_ns() - t0) * 1e-9, path.c_str());
+}
+
+void Engine::shared_prefix_open() {
+    if (cfg_.prefix_cache_shared.empty() || ranks_.empty()) return;
+    Rank& lead = *ranks_[0];
+    lead.prefix.set_shared(nullptr, true);
+    shared_prefix_.close();
+    if (!lead.prefix.enabled() || !lead.tierx.enabled() || !lead.tiers.host_on() ||
+        !lead.prefix.demotable()) {
+        RAD_WARN("shared prefix cache: --prefix-cache-shared needs the host tier "
+                 "(--prefix-cache-mib, and no streamed KV group), which is off here; not shared");
+        return;
+    }
+    std::string id = prefix_file_identity();
+    if (id.empty()) {
+        RAD_WARN("shared prefix cache: --prefix-cache-shared needs a .rad container to tell the "
+                 "model by; it is off for %s", cfg_.model.c_str());
+        return;
+    }
+    SharedPrefixStore::Geometry g;
+    g.entry_bytes = lead.tiers.arena().slot_bytes();
+    g.ckpt_bytes = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+    g.block_tokens = lead.prefix.block_size();
+    /* What a slot is cut to, as a saved cache's identity ends (prefix_file.cpp). */
+    id += fmt("; slot %lld, snapshot %lld, block %lld", (long long)g.entry_bytes,
+              (long long)g.ckpt_bytes, (long long)g.block_tokens);
+    SharedPrefixStore::Options o;
+    o.cap_bytes = cfg_.prefix_cache_shared_mib << 20;
+    o.ckpt_pct = (int)cfg_.prefix_cache_shared_ckpt_pct;
+    const int64_t ttl_s = cfg_.prefix_cache_shared_ttl >= 0 ? cfg_.prefix_cache_shared_ttl
+                                                            : cfg_.prefix_cache_ttl;
+    o.ttl_ns = (uint64_t)std::max<int64_t>(ttl_s, 0) * 1000000000ull;
+    o.fresh_ns = (uint64_t)std::max<int64_t>(cfg_.prefix_cache_shared_fresh_ms, 0) * 1000000ull;
+    o.evict_sample = (int)cfg_.prefix_cache_shared_evict_sample;
+    if (shared_prefix_.open(cfg_.prefix_cache_shared, id, g, o) != RAD_OK) return;
+    lead.prefix.set_shared(&shared_prefix_, cfg_.prefix_cache_shared_strict);
+    lead.prefix.set_shared_policy(cfg_.prefix_cache_shared_min_tokens,
+                                  cfg_.prefix_cache_shared_max_cost_pct);
+    if (!lead.prefix.shared_on()) shared_prefix_.close();
 }
 
 void Engine::prefix_file_load() {
@@ -4311,6 +4362,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             if (req.parcel_in) handoff_import(req);
             const uint64_t t0 = rad_mono_ns();
             PrefixCache& pc = ranks_[0]->prefix;
+            /* And what another engine of this model computed (--prefix-cache-shared): it lands
+             * in the host tier as host-only entries, which the plan below then brings back. */
+            if (pc.shared_on())
+                (void)b->shared_import(req, cvec_salt_for(req.sp.use_control_vector),
+                                       ck_store_.mem_arena());
             /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
              * list cannot hold would otherwise come back only as far as it reaches. One block
              * table serves every rank, so what rank 0's cache gives up is room on every rank. */
@@ -4471,6 +4527,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     /* Before the step loop, so no request is admitted against a half-loaded cache. */
     const bool serving = !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode();
+    if (serving) shared_prefix_open();
     if (serving) prefix_file_load();
 
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);

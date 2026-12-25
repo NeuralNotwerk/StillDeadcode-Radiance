@@ -26,6 +26,7 @@
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/ckpt_store.h"
+#include "mem/prefix_shared.h"
 #include "mem/parcel.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
@@ -1299,6 +1300,9 @@ private:
     std::string prefix_file_identity() const;
     void prefix_file_load();
     void prefix_file_save();
+    /* --prefix-cache-shared: map the file this model's engines share and attach it to rank 0's
+     * cache. Off, with a warning, wherever the host tier is off or the model has no identity. */
+    void shared_prefix_open();
     struct PrefixSaveStats {
         std::string path;
         int64_t     entries   = 0;
@@ -1349,6 +1353,9 @@ private:
      * rank's shard of one snapshot (KVManager::set_checkpoint_store). Off the card because no
      * kernel reads a snapshot; it is only copied back into a sequence's state. */
     CheckpointStore ck_store_;
+    /* The prefix cache this model's engines share (--prefix-cache-shared); rank 0's cache holds
+     * a pointer to it. CPU memory only: no transfer reads the mapping. */
+    SharedPrefixStore shared_prefix_;
     std::atomic<bool> ck_released_{ false };   /* release_host_spare closed it; unpark opens it */
     int64_t           ck_slot_ = 0, ck_cap_ = 0, ck_pinned_ = 0;
     int  repin_host_spare(std::string* why);
