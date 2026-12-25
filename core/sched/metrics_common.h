@@ -103,7 +103,10 @@ struct SchedMetricsCommon {
     int64_t shared_import_ns = 0, shared_export_ns = 0;
     int64_t shared_cost_skips = 0, shared_floor_tokens = 0, shared_host_released = 0;
     double  shared_import_bytes_per_s = 0, shared_prefill_tokens_per_s = 0;
-    int64_t shared_file[7] = {};
+    int64_t shared_file[9] = {};
+    int64_t shared_restored = 0, shared_restore_ns = 0;
+    double  shared_restore_tokens_per_s = 0;
+    int64_t shared_ckpt_refetched = 0;
     int64_t prefix_expired = 0, prefix_ckpt_expired = 0;   /* --prefix-cache-ttl */
     int64_t prefix_released = 0, prefix_ckpt_released = 0; /* DELETE /sessions */
     int64_t hit_cut_no_snapshot = 0, hit_cut_window = 0, hit_cut_adopt = 0;

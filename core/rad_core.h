@@ -1395,6 +1395,9 @@ struct Config {
     int64_t prefix_cache_shared_fresh_ms = 2000;
     int64_t prefix_cache_shared_evict_sample = 64;
     int64_t prefix_cache_shared_export_mib = 32;     /* a tick */
+    /* Where the pinned prompts (sticky) of the shared file are kept on disk: written when they
+     * change, put back by the engine that makes the file anew (after a boot). */
+    std::string prefix_cache_shared_save;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.

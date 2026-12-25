@@ -1303,6 +1303,10 @@ private:
     /* --prefix-cache-shared: map the file this model's engines share and attach it to rank 0's
      * cache. Off, with a warning, wherever the host tier is off or the model has no identity. */
     void shared_prefix_open();
+    /* A listed prompt's id (32 hex digits) as the key it is; the unsalted chain of a prompt's
+     * whole blocks, as an admission keys it. */
+    static bool shared_prefix_key(const std::string& id, BlockHash* out);
+    std::vector<BlockHash> shared_prefix_chain(const std::vector<int32_t>& tokens) const;
     struct PrefixSaveStats {
         std::string path;
         int64_t     entries   = 0;

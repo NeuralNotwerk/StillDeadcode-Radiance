@@ -81,7 +81,42 @@ SharedPrefixStore::Put put_i(SharedPrefixStore& s, uint64_t i, uint64_t parent_l
     const uint64_t sum = SharedPrefixStore::sum(b.data(), b.size());
     const uint64_t lin = SharedPrefixStore::lineage(parent_lin, sum, k);
     if (lin_out) *lin_out = lin;
-    return s.put_entry(k, toks_of(i).data(), b.data(), sum, lin, (int64_t)i, 0);
+    return s.put_entry(k, BlockHash{}, toks_of(i).data(), b.data(), sum, lin, (int64_t)i, 0);
+}
+
+/* A chain of the blocks `ids`, stored as an engine stores one: each names the one before it.
+ * `lins` gets every block's lineage. */
+bool put_chain(SharedPrefixStore& s, const std::vector<uint64_t>& ids,
+               std::vector<uint64_t>* lins = nullptr) {
+    uint64_t lin = SharedPrefixStore::kRootLineage;
+    if (lins) lins->clear();
+    for (size_t d = 0; d < ids.size(); ++d) {
+        std::vector<char> b;
+        const BlockHash k = key_of(ids[d]);
+        fill(&b, kEntry, k);
+        const uint64_t sum = SharedPrefixStore::sum(b.data(), b.size());
+        lin = SharedPrefixStore::lineage(lin, sum, k);
+        if (lins) lins->push_back(lin);
+        const SharedPrefixStore::Put put = s.put_entry(
+            k, d ? key_of(ids[d - 1]) : BlockHash{}, toks_of(ids[d]).data(), b.data(), sum, lin,
+            (int64_t)d, 0);
+        if (put != SharedPrefixStore::Put::Stored && put != SharedPrefixStore::Put::Exists)
+            return false;
+    }
+    return true;
+}
+
+std::vector<uint64_t> seq(uint64_t from, uint64_t n) {
+    std::vector<uint64_t> v;
+    for (uint64_t i = 0; i < n; ++i) v.push_back(from + i);
+    return v;
+}
+
+bool put_snap(SharedPrefixStore& s, uint64_t id, int64_t depth, uint64_t lin) {
+    std::vector<char> b;
+    fill(&b, kCkpt, key_of(id), 77);
+    const SharedPrefixStore::Put put = s.put_ckpt(key_of(id), (depth + 1) * kBlock, lin, b.data());
+    return put == SharedPrefixStore::Put::Stored || put == SharedPrefixStore::Put::Exists;
 }
 
 }  // namespace
@@ -618,6 +653,395 @@ std::vector<int32_t> prompt(int n, int base) {
 
 }  // namespace
 
+TEST(the_file_reads_back_as_the_prompts_stored_in_it) {
+    radtest::TempDir dir("pshared");
+    SharedPrefixStore s;
+    REQUIRE_OK(s.open(dir.path, "m", geo(), opt(2 << 20)));
+    /* Two prompts with one start: A is blocks 0..9, B is 0..3 and then six of its own. */
+    std::vector<uint64_t> a = seq(0, 10), b = seq(0, 4), la, lb;
+    for (uint64_t i = 0; i < 6; ++i) b.push_back(100 + i);
+    REQUIRE(put_chain(s, a, &la));
+    REQUIRE(put_chain(s, b, &lb));
+    /* A snapshot of A's lineage at its eighth block, and one over other bytes at its tenth. */
+    REQUIRE(put_snap(s, 7, 7, la[7]));
+    REQUIRE(put_snap(s, 9, 9, la[9] ^ 1));
+    /* What an eviction leaves: blocks whose chain no longer reaches the start. */
+    {
+        std::vector<char> bytes;
+        for (uint64_t d = 5; d < 8; ++d) {
+            const BlockHash k = key_of(500 + d);
+            fill(&bytes, kEntry, k);
+            REQUIRE(s.put_entry(k, key_of(500 + d - 1), toks_of(500 + d).data(), bytes.data(),
+                                SharedPrefixStore::sum(bytes.data(), bytes.size()), 9 + d,
+                                (int64_t)d, 0) == SharedPrefixStore::Put::Stored);
+        }
+    }
+
+    SharedPrefixStore::ListOptions lo;
+    lo.preview_tokens = 20;
+    SharedPrefixStore::Listing L = s.list(lo);
+    CHECK_EQ(L.n_prompts, 2ll);
+    CHECK_EQ(L.n_incomplete, 1ll);
+    CHECK_EQ(L.incomplete_entries, 3ll);
+    REQUIRE_EQ(L.prompts.size(), (size_t)2);
+    const SharedPrefixStore::Prompt* A = nullptr;
+    const SharedPrefixStore::Prompt* B = nullptr;
+    for (const auto& p : L.prompts) (p.id == key_of(9) ? A : B) = &p;
+    REQUIRE(A && B);
+    CHECK(B->id == key_of(105));
+    CHECK(A->complete && B->complete);
+    CHECK_EQ(A->tokens, 10 * kBlock);
+    CHECK_EQ(A->entries, 10ll);
+    CHECK_EQ(A->shared_tokens, 4 * kBlock);
+    CHECK_EQ(B->shared_tokens, 4 * kBlock);
+    CHECK_EQ(A->snapshots, 1ll);
+    CHECK_EQ(A->resume_tokens, 8 * kBlock);      /* the snapshot over other bytes is not its own */
+    CHECK_EQ(A->bytes, 10 * kEntry + kCkpt);
+    CHECK_EQ(B->snapshots, 0ll);
+    CHECK_EQ(B->resume_tokens, 0ll);             /* this model resumes from snapshots, and B has none */
+    CHECK(!A->sticky && A->sticky_entries == 0);
+    /* The previews are the prompt's own first and last tokens. */
+    std::vector<int32_t> head = toks_of(0), t1 = toks_of(1), tail = toks_of(104), t9 = toks_of(105);
+    head.insert(head.end(), t1.begin(), t1.begin() + 4);
+    tail.erase(tail.begin(), tail.begin() + 12);
+    tail.insert(tail.end(), t9.begin(), t9.end());
+    CHECK(B->head == head);
+    CHECK(B->tail == tail);
+
+    lo.incomplete = true;
+    lo.preview_tokens = 0;
+    L = s.list(lo);
+    REQUIRE_EQ(L.prompts.size(), (size_t)3);
+    int64_t n_inc = 0;
+    for (const auto& p : L.prompts) {
+        if (p.complete) continue;
+        ++n_inc;
+        CHECK(p.id == key_of(507));
+        CHECK_EQ(p.tokens, 8 * kBlock);
+        CHECK_EQ(p.entries, 3ll);
+        CHECK_EQ(p.resume_tokens, 0ll);
+    }
+    CHECK_EQ(n_inc, 1ll);
+    lo.limit = 1;
+    CHECK_EQ(s.list(lo).prompts.size(), (size_t)1);
+
+    /* Naming a prompt by its tokens: how far the file holds it from its start. */
+    std::vector<BlockHash> keys;
+    std::vector<int32_t> toks;
+    for (uint64_t i = 0; i < 12; ++i) {
+        keys.push_back(key_of(i));
+        const std::vector<int32_t> t = toks_of(i);
+        toks.insert(toks.end(), t.begin(), t.end());
+    }
+    CHECK_EQ(s.held_run(keys.data(), 12, toks.data()), 9ll);
+    toks[5 * kBlock] ^= 1;       /* other text under an equal key is not this prompt */
+    CHECK_EQ(s.held_run(keys.data(), 12, toks.data()), 4ll);
+    const BlockHash none = key_of(9999);
+    CHECK_EQ(s.held_run(&none, 1, nullptr), -1ll);
+}
+
+TEST(a_sticky_prompt_is_kept_through_eviction_and_expiry_until_it_is_unset) {
+    radtest::TempDir dir("pshared");
+    SharedPrefixStore s;
+    REQUIRE_OK(s.open(dir.path, "m", geo(), opt(2 << 20)));
+    const int64_t n = s.entry_slots(), nc = s.ckpt_slots();
+    REQUIRE(n >= 64);
+    REQUIRE(nc >= 8);
+    std::vector<uint64_t> a = seq(0, 10), b = seq(0, 4), la, lb;
+    for (uint64_t i = 0; i < 6; ++i) b.push_back(100 + i);
+    REQUIRE(put_chain(s, a, &la));
+    REQUIRE(put_chain(s, b, &lb));
+    REQUIRE(put_snap(s, 7, 7, la[7]));
+
+    SharedPrefixStore::StickyResult r;
+    CHECK(s.set_sticky(key_of(4242), true, &r) == SharedPrefixStore::Sticky::NotFound);
+    /* An operator's handle on the file sets it; the engine's handle follows. */
+    {
+        SharedPrefixStore admin;
+        REQUIRE_OK(admin.attach(s.path()));
+        REQUIRE(admin.set_sticky(key_of(9), true, &r) == SharedPrefixStore::Sticky::Done);
+    }
+    CHECK_EQ(r.tokens, 10 * kBlock);
+    CHECK_EQ(r.entries, 10ll);
+    CHECK_EQ(r.snapshots, 1ll);
+    CHECK_EQ(r.resume_tokens, 8 * kBlock);
+    CHECK_EQ(r.sticky_entries, 10ll);
+    CHECK_EQ(r.sticky_ckpts, 1ll);
+    CHECK_EQ(s.stats().sticky_entries, 10ll);
+    /* A snapshot stored afterwards over a kept block is kept with it. */
+    REQUIRE(put_snap(s, 9, 9, la[9]));
+    CHECK_EQ(s.stats().sticky_ckpts, 2ll);
+
+    /* The file turns over three times, entries and snapshots both. */
+    for (int64_t i = 0; i < 3 * n; ++i)
+        REQUIRE(put_i(s, 10000 + (uint64_t)i, 1) == SharedPrefixStore::Put::Stored);
+    for (int64_t i = 0; i < 3 * nc; ++i)
+        REQUIRE(put_snap(s, 10000 + (uint64_t)i, 0, 5));
+    std::vector<char> got((size_t)kEntry), want, ck((size_t)kCkpt);
+    for (uint64_t i = 0; i < 10; ++i) {
+        REQUIRE(s.read_entry(key_of(i), got.data(), 0, nullptr));
+        fill(&want, kEntry, key_of(i));
+        CHECK(got == want);
+    }
+    int64_t pos = 0;
+    CHECK(s.read_ckpt(key_of(7), ck.data(), la[7], &pos));
+    CHECK_EQ(pos, 8 * kBlock);
+    CHECK(s.read_ckpt(key_of(9), ck.data(), la[9], &pos));
+    CHECK(!s.find(key_of(105), nullptr));        /* B's own blocks went like anything else */
+    CHECK_EQ(s.stats().entries, n);
+    {
+        const SharedPrefixStore::Listing L = s.list({});
+        int64_t n_sticky = 0;
+        for (const auto& p : L.prompts) {
+            if (!p.sticky) continue;
+            ++n_sticky;
+            CHECK(p.id == key_of(9));
+            CHECK_EQ(p.sticky_entries, 10ll);
+            CHECK(p.complete);
+        }
+        CHECK_EQ(n_sticky, 1ll);
+        REQUIRE(!L.prompts.empty());
+        CHECK(L.prompts[0].sticky);              /* kept prompts are listed first */
+    }
+
+    /* A kept run longer than the eviction sample does not stop the file taking new entries. */
+    s.set_policy(-1, -1, 4);
+    for (int64_t i = 0; i < 2 * n; ++i)
+        REQUIRE(put_i(s, 30000 + (uint64_t)i, 1) == SharedPrefixStore::Put::Stored);
+    for (uint64_t i = 0; i < 10; ++i) CHECK(s.find(key_of(i), nullptr));
+    s.set_policy(-1, -1, 64);
+
+    /* Nor does it expire. */
+    s.set_policy(30ll * 1000000, -1, -1);        /* 30 ms */
+    ::usleep(90 * 1000);
+    CHECK(!s.find(key_of(30000 + (uint64_t)(2 * n - 1)), nullptr));
+    for (uint64_t i = 0; i < 10; ++i) CHECK(s.find(key_of(i), nullptr));
+    CHECK(s.read_ckpt(key_of(7), ck.data(), la[7], &pos));
+    s.set_policy(0, -1, -1);
+
+    /* Two kept prompts with one start: unsetting one leaves the other's blocks kept. */
+    REQUIRE(put_chain(s, b, &lb));
+    REQUIRE(s.set_sticky(key_of(105), true, &r) == SharedPrefixStore::Sticky::Done);
+    CHECK_EQ(r.sticky_entries, 16ll);
+    REQUIRE(s.set_sticky(key_of(9), false, &r) == SharedPrefixStore::Sticky::Done);
+    CHECK_EQ(r.sticky_entries, 10ll);
+    CHECK_EQ(r.sticky_ckpts, 0ll);               /* both snapshots stood on A's own blocks */
+    REQUIRE(s.set_sticky(key_of(105), false, &r) == SharedPrefixStore::Sticky::Done);
+    CHECK_EQ(s.stats().sticky_entries, 0ll);
+    /* And then they go when the file needs the room. */
+    for (int64_t i = 0; i < 2 * n; ++i)
+        REQUIRE(put_i(s, 50000 + (uint64_t)i, 1) == SharedPrefixStore::Put::Stored);
+    CHECK(!s.find(key_of(9), nullptr));
+
+    /* A chain an eviction broke is not kept, and neither is most of the file. */
+    {
+        std::vector<char> bytes;
+        const BlockHash k = key_of(700);
+        fill(&bytes, kEntry, k);
+        REQUIRE(s.put_entry(k, key_of(699), toks_of(700).data(), bytes.data(),
+                            SharedPrefixStore::sum(bytes.data(), bytes.size()), 3, 4, 0) ==
+                SharedPrefixStore::Put::Stored);
+        CHECK(s.set_sticky(k, true, &r) == SharedPrefixStore::Sticky::Incomplete);
+    }
+    REQUIRE(put_chain(s, seq(80000, (uint64_t)(n * 3 / 4 + 2))));
+    CHECK(s.set_sticky(key_of(80000 + (uint64_t)(n * 3 / 4 + 1)), true, &r) ==
+          SharedPrefixStore::Sticky::TooMany);
+    CHECK_EQ(s.stats().sticky_entries, 0ll);
+    REQUIRE(s.set_sticky(key_of(80000 + (uint64_t)(n / 2)), true, &r) == SharedPrefixStore::Sticky::Done);
+    CHECK_EQ(r.sticky_entries, n / 2 + 1);
+    /* Clearing the file forgets kept prompts with the rest. */
+    CHECK(s.clear() > 0);
+    CHECK_EQ(s.stats().sticky_entries, 0ll);
+    CHECK_EQ(s.stats().entries, 0ll);
+}
+
+TEST(a_prompt_pinned_before_it_is_stored_is_kept_once_it_is_and_through_a_clear) {
+    radtest::TempDir dir("pshared");
+    SharedPrefixStore s;
+    REQUIRE_OK(s.open(dir.path, "m", geo(), opt(2 << 20)));
+    const int64_t n = s.entry_slots();
+    using S = SharedPrefixStore;
+    /* The prompt is ten blocks; the engine that computes it may stop the chain at its eighth. */
+    S::PinSpec spec;
+    spec.key[0] = key_of(9); spec.tokens[0] = 10 * kBlock;
+    spec.key[1] = key_of(7); spec.tokens[1] = 8 * kBlock;
+    spec.n = 2;
+    S::StickyResult r;
+    CHECK(s.set_sticky(spec, true, /*pending=*/false, &r) == S::Sticky::NotFound);
+    REQUIRE(s.set_sticky(spec, true, /*pending=*/true, &r) == S::Sticky::Pending);
+    CHECK(r.id == key_of(9));
+    REQUIRE(s.set_sticky(spec, true, true, &r) == S::Sticky::Pending);   /* once, not twice */
+    REQUIRE_EQ(s.pins().size(), (size_t)1);
+    CHECK(!s.pins()[0].kept);
+    CHECK_EQ(s.pins()[0].tokens, 10 * kBlock);
+    CHECK_EQ(s.stats().sticky_entries, 0ll);
+
+    /* Stored as far as the shallower end: kept to there. */
+    std::vector<uint64_t> la;
+    REQUIRE(put_chain(s, seq(0, 8), &la));
+    s.maintain(true);
+    REQUIRE(s.pins()[0].kept);
+    CHECK_EQ(s.pins()[0].kept_tokens, 8 * kBlock);
+    CHECK_EQ(s.stats().sticky_entries, 8ll);
+    /* A snapshot that lands afterwards is kept with it, and the deeper end when it comes. */
+    REQUIRE(put_snap(s, 7, 7, la[7]));
+    CHECK_EQ(s.stats().sticky_ckpts, 1ll);
+    REQUIRE(put_chain(s, seq(0, 12), &la));
+    s.maintain(true);
+    CHECK_EQ(s.pins()[0].kept_tokens, 10 * kBlock);
+    CHECK_EQ(s.pins()[0].resume_tokens, 8 * kBlock);
+    CHECK_EQ(s.stats().sticky_entries, 10ll);       /* the two blocks past the pin are not */
+    {
+        S::ListOptions lo;
+        const S::Listing L = s.list(lo);
+        REQUIRE_EQ(L.prompts.size(), (size_t)1);
+        CHECK(!L.prompts[0].sticky);                 /* not to its end */
+        CHECK_EQ(L.prompts[0].sticky_entries, 10ll);
+    }
+    /* It outlasts the file's turnover... */
+    for (int64_t i = 0; i < 3 * n; ++i)
+        REQUIRE(put_i(s, 60000 + (uint64_t)i, 1) == S::Put::Stored);
+    CHECK(s.find(key_of(9), nullptr));
+    CHECK(!s.find(key_of(11), nullptr));
+    /* ...and a clear: nothing is held, the pin stands, and the prompt is kept when it returns. */
+    CHECK(s.clear() > 0);
+    CHECK_EQ(s.stats().sticky_entries, 0ll);
+    REQUIRE_EQ(s.pins().size(), (size_t)1);
+    CHECK(!s.pins()[0].kept);
+    REQUIRE(put_chain(s, seq(0, 10)));
+    s.maintain(true);
+    CHECK(s.pins()[0].kept);
+    CHECK_EQ(s.stats().sticky_entries, 10ll);
+    /* Unpinned by either end; clear(pins) takes the pins too. */
+    S::PinSpec by_other;
+    by_other.key[0] = key_of(7); by_other.n = 1;
+    REQUIRE(s.set_sticky(by_other, false, false, &r) == S::Sticky::Done);
+    CHECK(r.id == key_of(9));
+    CHECK(s.pins().empty());
+    CHECK_EQ(s.stats().sticky_entries, 0ll);
+    CHECK(s.set_sticky(by_other, false, false, &r) == S::Sticky::NotFound);
+    REQUIRE(s.set_sticky(spec, true, true, &r) == S::Sticky::Done);
+    CHECK(s.clear(/*pins=*/true) > 0);
+    CHECK(s.pins().empty());
+}
+
+TEST(a_prompt_is_evicted_by_id_back_to_what_other_prompts_share) {
+    radtest::TempDir dir("pshared");
+    SharedPrefixStore s;
+    REQUIRE_OK(s.open(dir.path, "m", geo(), opt(2 << 20)));
+    using S = SharedPrefixStore;
+    std::vector<uint64_t> a = seq(0, 10), b = seq(0, 4), la, lb;
+    for (uint64_t i = 0; i < 6; ++i) b.push_back(100 + i);
+    REQUIRE(put_chain(s, a, &la));
+    REQUIRE(put_chain(s, b, &lb));
+    REQUIRE(put_snap(s, 102, 6, lb[6]));
+    REQUIRE(put_snap(s, 3, 3, la[3]));
+    S::StickyResult r;
+    REQUIRE(s.set_sticky(key_of(9), true, &r) == S::Sticky::Done);
+    int64_t ne = -1, nc = -1;
+    CHECK(s.drop(key_of(4242), &ne, &nc) == S::Drop::NotFound);
+    CHECK(s.drop(key_of(9), &ne, &nc) == S::Drop::Kept);
+    CHECK(s.drop(key_of(102), &ne, &nc) == S::Drop::HasChildren);
+    /* B goes back to the start it shares with A, its snapshot with it; the shared one stays. */
+    REQUIRE(s.drop(key_of(105), &ne, &nc) == S::Drop::Done);
+    CHECK_EQ(ne, 6ll);
+    CHECK_EQ(nc, 1ll);
+    CHECK(!s.find(key_of(100), nullptr));
+    CHECK(s.find(key_of(3), nullptr));
+    CHECK_EQ(s.stats().entries, 10ll);
+    CHECK_EQ(s.stats().ckpts, 1ll);
+    /* Unpinned, A goes whole. */
+    REQUIRE(s.set_sticky(key_of(9), false, &r) == S::Sticky::Done);
+    REQUIRE(s.drop(key_of(9), &ne, &nc) == S::Drop::Done);
+    CHECK_EQ(ne, 10ll);
+    CHECK_EQ(s.stats().entries, 0ll);
+    CHECK_EQ(s.stats().ckpts, 0ll);
+    /* The slots are usable again. */
+    REQUIRE(put_chain(s, a));
+    CHECK_EQ(s.stats().entries, 10ll);
+}
+
+TEST(pinned_prompts_are_saved_to_disk_and_put_back_into_a_new_file) {
+    radtest::TempDir dir("pshared"), dir2("pshared2"), dir3("pshared3");
+    using S = SharedPrefixStore;
+    const std::string save = dir.path + "/pins.save";
+    std::vector<uint64_t> la;
+    {
+        S s;
+        REQUIRE_OK(s.open(dir.path, "m", geo(), opt(2 << 20)));
+        CHECK(s.made());
+        REQUIRE(put_chain(s, seq(0, 10), &la));
+        REQUIRE(put_snap(s, 7, 7, la[7]));
+        REQUIRE(put_chain(s, seq(200, 30)));            /* not pinned: not saved */
+        S::StickyResult r;
+        REQUIRE(s.set_sticky(key_of(9), true, &r) == S::Sticky::Done);
+        S::PinSpec later;                                /* a pin still waiting is saved too */
+        later.key[0] = key_of(999); later.tokens[0] = 64; later.n = 1;
+        REQUIRE(s.set_sticky(later, true, true, &r) == S::Sticky::Pending);
+        S::SaveStats st;
+        REQUIRE_OK(s.save(save, /*kept_only=*/true, &st));
+        CHECK_EQ(st.entries, 10ll);
+        CHECK_EQ(st.ckpts, 1ll);
+        CHECK_EQ(st.pins, 2ll);
+        CHECK_EQ(st.bytes, 10 * kEntry + kCkpt);
+        REQUIRE_OK(s.save(dir.path + "/all.save", /*kept_only=*/false, &st));
+        CHECK_EQ(st.entries, 40ll);
+    }
+    {
+        /* After a boot: an empty file of the same model. */
+        S s;
+        REQUIRE_OK(s.open(dir2.path, "m", geo(), opt(2 << 20)));
+        S::SaveStats st;
+        REQUIRE_OK(s.load(save, &st));
+        CHECK_EQ(st.entries, 10ll);
+        CHECK_EQ(st.ckpts, 1ll);
+        CHECK_EQ(st.pins, 2ll);
+        CHECK_EQ(s.stats().sticky_entries, 10ll);
+        CHECK_EQ(s.stats().sticky_ckpts, 1ll);
+        REQUIRE_EQ(s.pins().size(), (size_t)2);
+        /* What comes back is what was stored: the bytes, the tokens, the lineage. */
+        std::vector<char> got((size_t)kEntry), want;
+        S::Meta m;
+        REQUIRE(s.read_entry(key_of(9), got.data(), 0, &m));
+        fill(&want, kEntry, key_of(9));
+        CHECK(got == want);
+        CHECK_EQ(m.lin, la[9]);
+        std::vector<char> ck((size_t)kCkpt);
+        int64_t pos = 0;
+        REQUIRE(s.read_ckpt(key_of(7), ck.data(), la[7], &pos));
+        CHECK_EQ(pos, 8 * kBlock);
+        std::vector<BlockHash> keys;
+        std::vector<int32_t> toks;
+        for (uint64_t i = 0; i < 10; ++i) {
+            keys.push_back(key_of(i));
+            const std::vector<int32_t> t = toks_of(i);
+            toks.insert(toks.end(), t.begin(), t.end());
+        }
+        CHECK_EQ(s.find_run(keys.data(), 10, toks.data(), nullptr), 10ll);
+        /* A second load changes nothing. */
+        REQUIRE_OK(s.load(save, &st));
+        CHECK_EQ(s.stats().entries, 10ll);
+        CHECK_EQ(s.pins().size(), (size_t)2);
+    }
+    {
+        /* Another model's file takes none of it, nor does a save cut short. */
+        S s;
+        REQUIRE_OK(s.open(dir3.path, "other", geo(), opt(2 << 20)));
+        S::SaveStats st;
+        CHECK(s.load(save, &st) == RAD_E_FORMAT);
+        CHECK_EQ(s.stats().entries, 0ll);
+        CHECK(s.pins().empty());
+    }
+    {
+        S s;
+        REQUIRE_OK(s.open(dir3.path, "m", geo(), opt(2 << 20)));
+        REQUIRE(::truncate(save.c_str(), 3 * kEntry) == 0);
+        S::SaveStats st;
+        CHECK(s.load(save, &st) == RAD_E_FORMAT);
+        CHECK(s.stats().entries < 10);
+    }
+}
+
 TEST(attention_cache_published_by_one_engine_is_imported_by_another) {
     radtest::TempDir dir("pshared");
     Rig a, b;
@@ -970,6 +1394,70 @@ TEST(a_snapshot_saved_after_its_chain_was_offered_still_reaches_the_file) {
     fill(&want, b.ck.slot_bytes(), b.pc.prefix_key(q, {}, 128), 1 ^ 0xc0ffee);
     CHECK(std::memcmp(b.ck.at(hit.checkpoint_slot), want.data(), want.size()) == 0);
     b.pc.begin_step();
+}
+
+/* An engine's snapshot store is small beside its entries: a prompt whose blocks it still holds
+ * and whose snapshots it gave up is resumed from the file's snapshot, not computed again. */
+TEST(a_snapshot_this_engine_gave_up_is_fetched_back_for_a_chain_it_still_holds) {
+    radtest::TempDir dir("pshared");
+    Rig a;
+    REQUIRE_OK(a.init(/*linear=*/true, /*host_blocks=*/128, /*ckpt_slots=*/2));
+    SharedPrefixStore sa;
+    REQUIRE_OK(sa.open(dir.path, "m", a.geometry(), opt(8 << 20)));
+    REQUIRE(sa.ckpt_slots() >= 6);
+    a.pc.set_shared(&sa, true);
+
+    const std::vector<int32_t> p = prompt(160, 2000);
+    REQUIRE_OK(a.serve(p, { 64, 128 }, 1));
+    a.export_all();
+    CHECK_EQ(a.pc.shared_stats().ckpt_exported, 2ll);
+    /* Two more prompts take both of the store's slots. */
+    REQUIRE_OK(a.serve(prompt(160, 5000), { 64, 128 }, 1));
+    a.export_all();
+    std::vector<int32_t> q = p;
+    for (int i = 0; i < 40; ++i) q.push_back(9000 + i);
+    {
+        const CacheHit cut = a.pc.lookup(q, {});
+        CHECK_EQ(cut.n_linear_tokens, 0);        /* every block held, nothing to resume from */
+        a.pc.begin_step();
+    }
+    CHECK_EQ(a.pc.shared_import(q, {}, a.ck.mem_arena()), 0ll);    /* no entry was missing */
+    CHECK_EQ(a.pc.shared_stats().ckpt_refetched, 1ll);
+    CHECK_EQ(a.pc.shared_stats().ckpt_imported, 1ll);
+    {
+        const CacheHit hit = a.pc.lookup(q, {});
+        CHECK_EQ(hit.n_linear_tokens, 128);
+        REQUIRE(hit.checkpoint_slot >= 0);
+        std::vector<char> want;
+        fill(&want, a.ck.slot_bytes(), a.pc.prefix_key(q, {}, 128), 1 ^ 0xc0ffee);
+        CHECK(std::memcmp(a.ck.at(hit.checkpoint_slot), want.data(), want.size()) == 0);
+        a.pc.begin_step();
+    }
+    /* Holding it now, the next admission asks the file for nothing. */
+    CHECK_EQ(a.pc.shared_import(q, {}, a.ck.mem_arena()), 0ll);
+    CHECK_EQ(a.pc.shared_stats().ckpt_refetched, 1ll);
+
+    /* Another engine's snapshot over its own rounding of the same tokens is not taken for
+     * this engine's blocks. */
+    radtest::TempDir dir2("pshared");
+    Rig b, c;
+    REQUIRE_OK(b.init(/*linear=*/true, 128, 2));
+    REQUIRE_OK(c.init(/*linear=*/true, 128, 2));
+    SharedPrefixStore sb, sc;
+    REQUIRE_OK(sb.open(dir2.path, "m", b.geometry(), opt(8 << 20)));
+    REQUIRE_OK(sc.open(dir2.path, "m", c.geometry(), opt(8 << 20)));
+    b.pc.set_shared(&sb, true);
+    c.pc.set_shared(&sc, true);
+    REQUIRE_OK(b.serve(p, { 64, 128 }, /*salt=*/1));
+    b.export_all();
+    REQUIRE_OK(c.serve(p, { 64, 128 }, /*salt=*/2));    /* same keys, other bytes */
+    c.export_all();
+    REQUIRE_OK(c.serve(prompt(160, 5000), { 64, 128 }, 2));
+    c.export_all();
+    CHECK_EQ(c.pc.shared_import(q, {}, c.ck.mem_arena()), 0ll);
+    CHECK_EQ(c.pc.shared_stats().ckpt_refetched, 0ll);
+    CHECK_EQ(c.pc.lookup(q, {}).n_linear_tokens, 0);
+    c.pc.begin_step();
 }
 
 /* A fixed floor: fewer tokens than it are neither offered to the file nor taken from it. */

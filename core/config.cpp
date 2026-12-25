@@ -964,6 +964,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    (default 32): more publishes a long prompt sooner and\n"
                 "                                    holds the step thread longer",
                 &Config::prefix_cache_shared_export_mib, 1, 65536),
+        opt_str("--prefix-cache-shared-save", "FILE",
+                "keep the shared cache's pinned (sticky) prompts in FILE: saved\n"
+                "                                    when they change, put back when the shared file is\n"
+                "                                    made anew, as after a boot. The same FILE on every\n"
+                "                                    engine sharing the cache",
+                &Config::prefix_cache_shared_save, "off"),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"

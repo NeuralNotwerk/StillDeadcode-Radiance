@@ -602,6 +602,8 @@ public:
     void set_shared_policy(int64_t min_tokens, int64_t max_cost_pct);
     /* A step that only prefilled: `tokens` in `ns`. */
     void shared_note_prefill(int64_t tokens, int64_t ns);
+    /* An admission's restore from the host tier: `entries` came back to the card in `ns`. */
+    void shared_note_restore(int64_t entries, int64_t ns);
     /* The floor in force: the fixed one, or under timings the fewest tokens an import pays for
      * (0: any; -1: none, reading the file costs more than computing). */
     int64_t shared_floor_tokens() const;
@@ -627,23 +629,31 @@ public:
         int64_t export_refused = 0;                /* the file had no slot to give */
         int64_t imports = 0;                       /* admissions that brought something in */
         int64_t imported = 0, ckpt_imported = 0;
+        /* Of ckpt_imported: fetched for a chain whose entries this engine still held. */
+        int64_t ckpt_refetched = 0;
         int64_t lineage_rejects = 0;               /* chains whose snapshots were not this lineage */
         int64_t no_room = 0;                       /* imports the host tier or store had no room for */
         int64_t import_ns = 0, export_ns = 0;      /* step-thread time */
         int64_t host_released = 0;                 /* host copies given back: the file holds them */
         int64_t cost_skips = 0;                    /* imports not worth their time or under the floor */
+        /* Entries brought from the host tier back to the card at admission, imported ones
+         * among them, and the step thread's time on it: what an import's time is on top of. */
+        int64_t restored = 0, restore_ns = 0;
+        double  restore_tokens_per_s = 0;          /* smoothed; 0 unknown */
         int64_t floor_tokens = 0;                  /* shared_floor_tokens() */
         double  import_bytes_per_s = 0;            /* the estimates the floor comes from; 0 unknown */
         double  prefill_tokens_per_s = 0;
         /* The file's own, every engine's together (SharedPrefixStore::Stats). */
         int64_t file_entries = 0, file_ckpts = 0, file_entry_slots = 0, file_ckpt_slots = 0;
         int64_t file_evictions = 0, file_bad_reads = 0, file_rebuilds = 0;
+        int64_t file_sticky_entries = 0, file_sticky_ckpts = 0;
     };
     SharedStats shared_stats() const {
         SharedStats s = sh_stats_;
         s.floor_tokens = shared_floor_tokens();
         s.import_bytes_per_s = sh_import_ns_byte_ > 0 ? 1e9 / sh_import_ns_byte_ : 0;
         s.prefill_tokens_per_s = sh_prefill_ns_tok_ > 0 ? 1e9 / sh_prefill_ns_tok_ : 0;
+        s.restore_tokens_per_s = sh_restore_ns_tok_ > 0 ? 1e9 / sh_restore_ns_tok_ : 0;
         shared_file_stats(&s);
         return s;
     }
@@ -871,6 +881,12 @@ private:
     /* The lineage of this cache's own copy of hs[0..n): known where every block has a landed
      * host copy, 0 otherwise. Sums what was not summed yet. */
     uint64_t sh_local_lineage(const std::vector<BlockHash>& hs, int64_t n);
+    /* This cache holds hs[0..n_have) and no snapshot of its own as deep as the file's: fetch the
+     * file's, so the blocks it still holds are resumed from and not computed again. */
+    void     sh_import_ckpt(const std::vector<BlockHash>& hs, const std::vector<int32_t>& tokens,
+                            int64_t n_have, HostArena* ck_store);
+    void     sh_adopt_ckpt(const BlockHash& prefix, int64_t pos, int32_t slot, uint64_t sid,
+                           uint64_t now);
     void     sh_enqueue(const std::vector<BlockHash>& hs, uint64_t now_ns);
     void     shared_file_stats(SharedStats* s) const;
     /* Exported entries still on the card, oldest export first: when the host tier runs short
@@ -886,6 +902,7 @@ private:
     double      sh_max_cost_ = 1.0;
     double      sh_import_ns_byte_ = 0;   /* smoothed; 0 unknown */
     double      sh_prefill_ns_tok_ = 0;
+    double      sh_restore_ns_tok_ = 0;   /* host tier to card */
     uint64_t    sh_probe_ns_ = 0;         /* when the file was last probed */
     int64_t     sh_entry_bytes_ = 0, sh_ckpt_bytes_ = 0;
     /* Whether `tokens` more of a chain, read as `bytes`, are worth importing. */
