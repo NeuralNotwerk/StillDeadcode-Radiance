@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <cstring>
 #include <ctime>
+#include <unordered_map>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -32,13 +33,26 @@ namespace rad {
 namespace {
 
 constexpr uint64_t kMagic       = 0x4853584650444152ull;   /* "RADPFXSH" */
-constexpr uint32_t kVersion     = 2;
+constexpr uint32_t kVersion     = 4;
 constexpr int64_t  kHeaderBytes = 65536;
 constexpr int64_t  kPage        = 4096;
 constexpr uint32_t kFree = 0, kWriting = 1, kReady = 2;
 /* A slot left Writing this long belongs to a writer that died. A live one finishes a payload in
  * milliseconds. */
 constexpr uint64_t kStaleWriteNs = 60ull * 1000000000ull;
+/* Slot flags. Kept: not given up for room and never expired; derived from the pins (restick).
+ * Mark is restick's own, set and cleared inside it. */
+constexpr uint8_t kKept = 1, kMark = 4;
+constexpr int64_t  kPinCap = 1024;
+/* A put that may have completed a pinned chain asks for a restick; they are done at most this
+ * often, since each is a pass over every slot header under the file's lock. */
+constexpr uint64_t kRestickNs = 1000000000ull;
+/* The kept set is saved once it has stood still this long, and a save claimed this long ago
+ * belongs to an engine that died. */
+constexpr uint64_t kSaveQuietNs = 20ull * 1000000000ull;
+constexpr uint64_t kSaveStaleNs = 1800ull * 1000000000ull;
+constexpr uint64_t kSaveMagic = 0x4556415350444152ull;   /* "RADPSAVE" */
+constexpr uint64_t kSaveEnd   = 0x444e455350444152ull;   /* "RADPSEND" */
 
 uint64_t now_ns() {
     /* CLOCK_MONOTONIC is the host's, the same in every container on it, and the file does not
@@ -81,16 +95,27 @@ void id_hash(const std::string& id, uint64_t* hi, uint64_t* lo) {
 
 struct SharedPrefixStore::Slot {
     BlockHash key;
+    BlockHash parent;    /* an entry's: the block before it in its chain, zero for the first */
     /* Bumped under the lock whenever the slot changes hands or state; read without it by a
      * reader checking that its copy was not written under. */
     std::atomic<uint64_t> gen;
     uint64_t sum;        /* the payload's checksum */
     uint64_t lin;        /* lineage */
     uint64_t used_ns;    /* last put or hit; while Writing, when the write began */
+    uint64_t made_ns;    /* when it was stored */
     int64_t  depth;      /* an entry's block index in its chain; a snapshot's token position */
     uint32_t state;
     uint8_t  n_children;
-    uint8_t  pad[3];
+    uint8_t  flags;
+    uint8_t  pad[2];
+};
+
+struct SharedPrefixStore::Pin {
+    BlockHash key[3];    /* its ends, deepest first */
+    int64_t   tokens[3];
+    uint64_t  made_ns;
+    uint32_t  n;         /* ends in use; 0: a free row */
+    uint32_t  pad;
 };
 
 struct SharedPrefixStore::Header {
@@ -116,6 +141,15 @@ struct SharedPrefixStore::Header {
     /* The policy every engine follows (Options). */
     uint64_t ttl_ns, fresh_ns;
     int64_t  evict_sample;
+    int64_t  sticky_e, sticky_c;    /* slots Kept */
+    int64_t  off_pins;
+    int64_t  pins, pins_open;       /* rows in use; of them, those that keep nothing yet */
+    uint64_t pins_gen;              /* bumped when the pins or what they keep change */
+    uint64_t pins_sig;              /* a hash of the kept slots, to tell a change by */
+    uint64_t pins_change_ns, restick_ns;
+    uint64_t saved_gen, saving_ns;  /* the pins_gen on disk; when an engine began saving */
+    std::atomic<uint32_t> restick_due;
+    uint32_t pad2;
     uint32_t id_len;
     char     id[1];                 /* id_len bytes, truncated to what the header holds */
 };
@@ -134,6 +168,7 @@ struct SharedPrefixStore::Table {
     int64_t*  used = nullptr;
     int64_t*  ready = nullptr;
     int64_t*  evicted = nullptr;
+    int64_t*  sticky = nullptr;
 };
 
 /* The process's threads first, then the file. Every section may stamp a slot, so each one is
@@ -202,7 +237,13 @@ uint64_t SharedPrefixStore::lineage(uint64_t parent, uint64_t payload_sum, const
 
 SharedPrefixStore::~SharedPrefixStore() { close(); }
 
+SharedPrefixStore::Pin* SharedPrefixStore::pin_table() const {
+    return reinterpret_cast<Pin*>(base_ + hdr_->off_pins);
+}
+
 void SharedPrefixStore::close() {
+    if (saver_.joinable()) saver_.join();
+    made_ = false;
     if (base_) ::munmap(base_, (size_t)map_bytes_);
     if (fd_ >= 0) ::close(fd_);
     base_ = nullptr;
@@ -218,8 +259,11 @@ int SharedPrefixStore::open(const std::string& dir, const std::string& identity,
     if (dir.empty() || identity.empty() || g.entry_bytes <= 0 || g.block_tokens <= 0 ||
         g.ckpt_bytes < 0)
         return RAD_E_INVAL;
+    /* The layout version is in the name: a build with another layout makes its own file beside
+     * the old one, so engines can be replaced one at a time. The old file is the operator's to
+     * remove once nothing has it open. */
     uint64_t hi = 0, lo = 0;
-    id_hash(identity, &hi, &lo);
+    id_hash(identity + fmt("; layout %u", kVersion), &hi, &lo);
     path_ = fmt("%s/radiance-prefix-%016llx%016llx.shm", dir.c_str(), (unsigned long long)hi,
                 (unsigned long long)lo);
 
@@ -299,13 +343,15 @@ int SharedPrefixStore::open(const std::string& dir, const std::string& identity,
                      humanb(o.cap_bytes).c_str(), humanb(g.ckpt_bytes).c_str());
             return RAD_E_INVAL;
         }
-        int64_t n_e = (o.cap_bytes - kHeaderBytes - n_c * c_each - 4 * kPage) / e_each;
+        const int64_t pin_bytes = kPinCap * (int64_t)sizeof(Pin);
+        int64_t n_e = (o.cap_bytes - kHeaderBytes - pin_bytes - n_c * c_each - 4 * kPage) / e_each;
         Header h{};
         auto lay = [&](int64_t ne) {
             h.n_e = ne; h.n_c = n_c;
             h.idx_e = pow2_at_least(2 * ne);
             h.idx_c = n_c > 0 ? pow2_at_least(2 * n_c) : 0;
             int64_t off = kHeaderBytes;
+            h.off_pins = off;  off += pin_bytes;
             h.off_eidx = off;  off += h.idx_e * 4;
             h.off_cidx = off;  off += h.idx_c * 4;
             off = round_up(off, 64);
@@ -355,6 +401,7 @@ int SharedPrefixStore::open(const std::string& dir, const std::string& identity,
         H->off_eidx = h.off_eidx; H->off_cidx = h.off_cidx; H->off_eslot = h.off_eslot;
         H->off_cslot = h.off_cslot; H->off_etok = h.off_etok; H->off_epay = h.off_epay;
         H->off_cpay = h.off_cpay;
+        H->off_pins = h.off_pins;
         H->ttl_ns = o.ttl_ns;
         H->fresh_ns = o.fresh_ns;
         H->evict_sample = std::clamp(o.evict_sample, 1, 4096);
@@ -364,6 +411,7 @@ int SharedPrefixStore::open(const std::string& dir, const std::string& identity,
         H->magic = magic;
         base_ = static_cast<char*>(m);
         map_bytes_ = size;
+        made_ = true;
         RAD_INFO("shared prefix cache: made %s, %s: %lld entries (%lld tokens) and %lld "
                  "snapshot(s)", path_.c_str(), humanb(size).c_str(), (long long)h.n_e,
                  (long long)(h.n_e * g.block_tokens), (long long)h.n_c);
@@ -429,6 +477,7 @@ SharedPrefixStore::Table SharedPrefixStore::table(bool ckpt) const {
         t.pay_bytes = h->ckpt_bytes;
         t.hand = &h->hand_c; t.used = &h->used_c; t.ready = &h->ready_c;
         t.evicted = &h->ckpt_evictions;
+        t.sticky = &h->sticky_c;
     } else {
         t.idx = reinterpret_cast<uint32_t*>(base_ + h->off_eidx);
         t.idx_n = h->idx_e;
@@ -439,6 +488,7 @@ SharedPrefixStore::Table SharedPrefixStore::table(bool ckpt) const {
         t.tok = reinterpret_cast<int32_t*>(base_ + h->off_etok);
         t.hand = &h->hand_e; t.used = &h->used_e; t.ready = &h->ready_e;
         t.evicted = &h->evictions;
+        t.sticky = &h->sticky_e;
     }
     return t;
 }
@@ -494,26 +544,31 @@ void SharedPrefixStore::idx_erase(const Table& t, const BlockHash& key) {
 void SharedPrefixStore::rebuild(const Table& t) {
     if (t.idx_n <= 0) return;
     std::memset(t.idx, 0, (size_t)t.idx_n * sizeof(uint32_t));
-    int64_t used = 0, ready = 0;
+    int64_t used = 0, ready = 0, sticky = 0;
     for (int64_t s = 0; s < t.n; ++s) {
         Slot& S = t.slots[s];
         if (S.state == kReady) {
             /* Two slots under one key: the update that died was storing the second. */
             if (idx_find(t, S.key) >= 0) {
                 S.state = kFree;
+                S.flags = 0;
                 S.gen.fetch_add(1, std::memory_order_acq_rel);
                 continue;
             }
             idx_insert(t, S.key, (int32_t)s);
             ++used; ++ready;
+            if (S.flags & kKept) ++sticky;
         } else if (S.state == kWriting) {
+            S.flags = 0;
             ++used;     /* its writer finishes it or take_slot reclaims it */
         } else {
             S.state = kFree;
+            S.flags = 0;
         }
     }
     *t.used = used;
     *t.ready = ready;
+    *t.sticky = sticky;
     if (*t.hand < 0 || *t.hand >= t.n) *t.hand = 0;
 }
 
@@ -528,6 +583,7 @@ void SharedPrefixStore::recover() {
 
 bool SharedPrefixStore::expired(const Slot& s, uint64_t now) const {
     const uint64_t ttl = hdr_->ttl_ns;
+    if (s.flags & kKept) return false;
     return ttl > 0 && now > s.used_ns && now - s.used_ns > ttl;
 }
 
@@ -549,9 +605,15 @@ int32_t SharedPrefixStore::take_slot(const Table& t, uint64_t now) {
     bool best_dead = false;
     const int64_t sample = std::min<int64_t>(std::clamp<int64_t>(hdr_->evict_sample, 1, 4096), t.n);
     const uint64_t fresh = hdr_->fresh_ns;
-    for (int64_t k = 0; k < sample; ++k) {
+    /* Kept slots are passed over without using up the sample: a kept prompt is a run of slots
+     * far longer than one, and a hand inside the run would otherwise find nothing to give up
+     * and refuse the put, once for every sample's worth of the run. */
+    int64_t seen = 0, k = 0;
+    for (; k < t.n && seen < sample; ++k) {
         const int64_t s = (*t.hand + k) % t.n;
         const Slot& S = t.slots[s];
+        if (S.state == kReady && (S.flags & kKept)) continue;
+        ++seen;
         if (S.state == kWriting) {
             if (now > S.used_ns && now - S.used_ns > kStaleWriteNs) { best = s; best_dead = true; break; }
             continue;
@@ -563,7 +625,7 @@ int32_t SharedPrefixStore::take_slot(const Table& t, uint64_t now) {
         const Slot& B = t.slots[best];
         if (S.used_ns < B.used_ns || (S.used_ns == B.used_ns && S.depth > B.depth)) best = s;
     }
-    *t.hand = (*t.hand + sample) % t.n;
+    *t.hand = (*t.hand + std::max<int64_t>(k, 1)) % t.n;
     if (best < 0) return -1;
     (void)best_dead;
     Slot& V = t.slots[best];
@@ -574,6 +636,7 @@ int32_t SharedPrefixStore::take_slot(const Table& t, uint64_t now) {
     }
     if (V.state != kFree) --*t.used;
     V.state = kFree;
+    V.flags = 0;
     V.gen.fetch_add(1, std::memory_order_acq_rel);
     return (int32_t)best;
 }
@@ -581,6 +644,7 @@ int32_t SharedPrefixStore::take_slot(const Table& t, uint64_t now) {
 /* ------------------------------------------------------------------ put and read */
 
 SharedPrefixStore::Put SharedPrefixStore::put(bool ckpt, const BlockHash& key,
+                                              const BlockHash& parent,
                                               const int32_t* tokens, const void* bytes,
                                               uint64_t sum_v, uint64_t lin, int64_t depth,
                                               uint8_t n_children) {
@@ -607,6 +671,7 @@ SharedPrefixStore::Put SharedPrefixStore::put(bool ckpt, const BlockHash& key,
              * bytes replace it. */
             idx_erase(t, key);
             S.state = kFree;
+            S.flags = 0;
             S.gen.fetch_add(1, std::memory_order_acq_rel);
             --*t.ready; --*t.used;
         }
@@ -614,6 +679,8 @@ SharedPrefixStore::Put SharedPrefixStore::put(bool ckpt, const BlockHash& key,
         if (slot < 0) return Put::Refused;
         Slot& S = t.slots[slot];
         S.key = key;
+        S.parent = parent;
+        S.flags = 0;
         S.state = kWriting;
         S.used_ns = now;
         g = S.gen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -636,6 +703,7 @@ SharedPrefixStore::Put SharedPrefixStore::put(bool ckpt, const BlockHash& key,
             /* Another engine stored the key meanwhile; theirs stays. */
             const bool eq = same(t.slots[have]);
             S.state = kFree;
+            S.flags = 0;
             S.gen.fetch_add(1, std::memory_order_acq_rel);
             --*t.used;
             if (!eq) ++hdr_->differs;
@@ -645,28 +713,57 @@ SharedPrefixStore::Put SharedPrefixStore::put(bool ckpt, const BlockHash& key,
         S.lin = lin;
         S.depth = depth;
         S.n_children = n_children;
-        S.used_ns = now_ns();
+        S.used_ns = S.made_ns = now_ns();
         S.state = kReady;
+        if (ckpt) {
+            /* Over a kept entry of its lineage: the chain is kept to be hit, and on a model
+             * with snapshots a hit ends on one. */
+            const Table te = table(false);
+            const int32_t e = idx_find(te, key);
+            if (e >= 0 && te.slots[e].state == kReady && (te.slots[e].flags & kKept) &&
+                te.slots[e].lin == lin) {
+                S.flags = kKept;
+                ++*t.sticky;
+                /* As restick would have counted it, so the save on disk gains it too. */
+                hdr_->pins_sig += mix64(key.hi ^ mix64(key.lo ^ lin ^ 0x636bull));
+                ++hdr_->pins_gen;
+                hdr_->pins_change_ns = S.made_ns;
+            }
+        }
         S.gen.fetch_add(1, std::memory_order_acq_rel);
         idx_insert(t, key, slot);
         ++*t.ready;
         ++(ckpt ? hdr_->ckpt_puts : hdr_->entry_puts);
+        if (!ckpt && hdr_->pins > 0) {
+            /* A pin that keeps nothing yet may be this chain's; one that keeps a shallower end
+             * takes a deeper one when it comes. */
+            bool due = hdr_->pins_open > 0;
+            const Pin* P = pin_table();
+            for (int64_t i = 0; i < kPinCap && !due; ++i)
+                for (uint32_t k = 0; k < P[i].n && !due; ++k) due = P[i].key[k] == key;
+            if (due) hdr_->restick_due.store(1, std::memory_order_relaxed);
+        }
+        const uint64_t now = now_ns();
+        if (hdr_->restick_due.load(std::memory_order_relaxed) &&
+            (now < hdr_->restick_ns || now - hdr_->restick_ns > kRestickNs))
+            restick();
     }
     return Put::Stored;
 }
 
-SharedPrefixStore::Put SharedPrefixStore::put_entry(const BlockHash& key, const int32_t* tokens,
-                                                    const void* bytes, uint64_t sum_v,
-                                                    uint64_t lin, int64_t depth,
+SharedPrefixStore::Put SharedPrefixStore::put_entry(const BlockHash& key, const BlockHash& parent,
+                                                    const int32_t* tokens, const void* bytes,
+                                                    uint64_t sum_v, uint64_t lin, int64_t depth,
                                                     uint8_t n_children) {
     if (!tokens) return Put::Refused;
-    return put(false, key, tokens, bytes, sum_v, lin, depth, n_children);
+    return put(false, key, parent, tokens, bytes, sum_v, lin, depth, n_children);
 }
 
 SharedPrefixStore::Put SharedPrefixStore::put_ckpt(const BlockHash& prefix, int64_t pos,
                                                    uint64_t lin, const void* bytes) {
     if (!enabled() || n_c_ <= 0 || !bytes) return Put::Refused;
-    return put(true, prefix, nullptr, bytes, sum(bytes, (size_t)geo_.ckpt_bytes), lin, pos, 0);
+    return put(true, prefix, BlockHash{}, nullptr, bytes, sum(bytes, (size_t)geo_.ckpt_bytes), lin,
+               pos, 0);
 }
 
 bool SharedPrefixStore::read(bool ckpt, const BlockHash& key, void* dst, uint64_t want_sum,
@@ -768,6 +865,696 @@ int64_t SharedPrefixStore::find_run(const BlockHash* keys, int64_t n, const int3
     return i;
 }
 
+/* ------------------------------------------------------------------ prompts */
+
+int64_t SharedPrefixStore::held_run(const BlockHash* keys, int64_t n, const int32_t* tokens) {
+    if (!enabled() || !keys || n <= 0) return -1;
+    const Table te = table(false);
+    Lock lk(this);
+    const uint64_t now = now_ns();
+    int64_t i = 0;
+    for (; i < n; ++i) {
+        const int32_t s = idx_find(te, keys[i]);
+        if (s < 0) break;
+        const Slot& S = te.slots[s];
+        if (S.state != kReady || expired(S, now)) break;
+        if (tokens && std::memcmp(te.tok + (int64_t)s * geo_.block_tokens,
+                                  tokens + i * geo_.block_tokens,
+                                  (size_t)geo_.block_tokens * sizeof(int32_t)) != 0)
+            break;
+    }
+    return i - 1;
+}
+
+/* Kept is, for every pin, each block from the deepest of its ends whose chain the file holds
+ * whole down to the chain's first, and the snapshots of the chain's lineage on them. Recomputed
+ * whole: chains share their starts, so taking one pin away cannot tell on its own which blocks
+ * another still holds. */
+void SharedPrefixStore::restick() {
+    const Table te = table(false);
+    const Table tc = table(true);
+    const uint64_t now = now_ns();
+    /* Held: there, and either kept until now (kept slots do not expire) or not expired. */
+    auto held = [&](const Slot& S) {
+        return S.state == kReady && ((S.flags & kKept) || !expired(S, now));
+    };
+    Pin* P = pin_table();
+    int64_t used = 0, open = 0;
+    for (int64_t i = 0; i < kPinCap; ++i) {
+        if (P[i].n == 0) continue;
+        ++used;
+        bool kept = false;
+        for (uint32_t k = 0; k < P[i].n && k < 3 && !kept; ++k) {
+            const int32_t end = idx_find(te, P[i].key[k]);
+            if (end < 0 || !held(te.slots[end])) continue;
+            /* Whole, or it is not kept: blocks above a gap cannot be hit. */
+            bool whole = false;
+            int64_t want = te.slots[end].depth;
+            for (int32_t at = end; at >= 0;) {
+                const Slot& S = te.slots[at];
+                if (!held(S) || S.depth != want) break;
+                if (S.depth == 0 || (S.flags & kMark)) { whole = true; break; }
+                --want;
+                at = idx_find(te, S.parent);
+            }
+            if (!whole) continue;
+            for (int32_t at = end; at >= 0;) {
+                Slot& S = te.slots[at];
+                if (S.flags & kMark) break;      /* the rest is another pin's, marked already */
+                S.flags |= kMark;
+                if (tc.n > 0) {
+                    const int32_t c = idx_find(tc, S.key);
+                    if (c >= 0 && held(tc.slots[c]) && tc.slots[c].lin == S.lin)
+                        tc.slots[c].flags |= kMark;
+                }
+                at = S.depth > 0 ? idx_find(te, S.parent) : -1;
+            }
+            kept = true;
+        }
+        if (!kept) ++open;
+    }
+    uint64_t sig = 0;
+    int64_t n[2] = { 0, 0 };
+    for (const bool ck : { false, true }) {
+        const Table t = ck ? tc : te;
+        for (int64_t s = 0; s < t.n; ++s) {
+            Slot& S = t.slots[s];
+            if (S.state == kReady && (S.flags & kMark)) {
+                S.flags = kKept;
+                ++n[ck];
+                sig += mix64(S.key.hi ^ mix64(S.key.lo ^ S.lin ^ (ck ? 0x636bull : 0)));
+            } else {
+                S.flags = 0;
+            }
+        }
+    }
+    hdr_->sticky_e = n[0];
+    hdr_->sticky_c = n[1];
+    hdr_->pins = used;
+    hdr_->pins_open = open;
+    hdr_->restick_ns = now;
+    hdr_->restick_due.store(0, std::memory_order_relaxed);
+    if (sig != hdr_->pins_sig) {
+        hdr_->pins_sig = sig;
+        ++hdr_->pins_gen;
+        hdr_->pins_change_ns = now;
+    }
+}
+
+SharedPrefixStore::Sticky SharedPrefixStore::set_sticky(const PinSpec& spec, bool on,
+                                                        bool pending, StickyResult* out) {
+    if (out) *out = StickyResult{};
+    if (!enabled() || spec.n < 1 || spec.n > 3) return Sticky::NotFound;
+    const Table te = table(false);
+    const Table tc = table(true);
+    Lock lk(this);
+    const uint64_t now = now_ns();
+    Pin* P = pin_table();
+    auto held = [&](const Slot& S) { return S.state == kReady && !expired(S, now); };
+    /* The deepest end whose chain is whole, and what the chain is. */
+    StickyResult r;
+    r.id = spec.key[0];
+    r.tokens = spec.tokens[0];
+    bool any = false, whole = false;
+    for (int k = 0; k < spec.n && !whole; ++k) {
+        const int32_t end = idx_find(te, spec.key[k]);
+        if (end < 0 || !held(te.slots[end])) continue;
+        any = true;
+        StickyResult c;
+        int64_t want = te.slots[end].depth;
+        bool ok = false;
+        for (int32_t at = end; at >= 0;) {
+            const Slot& S = te.slots[at];
+            if (!held(S) || S.depth != want) break;
+            ++c.entries;
+            if (tc.n > 0) {
+                const int32_t ck = idx_find(tc, S.key);
+                if (ck >= 0 && held(tc.slots[ck]) && tc.slots[ck].lin == S.lin) {
+                    ++c.snapshots;
+                    c.resume_tokens = std::max(c.resume_tokens, tc.slots[ck].depth);
+                }
+            }
+            if (S.depth == 0) { ok = true; break; }
+            --want;
+            at = idx_find(te, S.parent);
+        }
+        if (!ok) continue;
+        whole = true;
+        r.entries = c.entries; r.snapshots = c.snapshots;
+        r.tokens = (te.slots[end].depth + 1) * geo_.block_tokens;
+        r.resume_tokens = tc.n > 0 ? c.resume_tokens : r.tokens;
+    }
+    /* The pin there already: any end in common. */
+    int64_t row = -1, free_row = -1;
+    for (int64_t i = 0; i < kPinCap; ++i) {
+        if (P[i].n == 0) { if (free_row < 0) free_row = i; continue; }
+        for (uint32_t a = 0; a < P[i].n && row < 0; ++a)
+            for (int b = 0; b < spec.n && row < 0; ++b)
+                if (P[i].key[a] == spec.key[b]) row = i;
+        if (row >= 0) break;
+    }
+    if (!on) {
+        if (row < 0) return Sticky::NotFound;
+        r.id = P[row].key[0];
+        std::memset(static_cast<void*>(&P[row]), 0, sizeof(Pin));
+        ++hdr_->pins_gen;
+        hdr_->pins_change_ns = now;
+        restick();
+        r.sticky_entries = hdr_->sticky_e;
+        r.sticky_ckpts = hdr_->sticky_c;
+        if (out) *out = r;
+        return Sticky::Done;
+    }
+    if (!whole && !pending) return any ? Sticky::Incomplete : Sticky::NotFound;
+    if (row < 0) {
+        if (free_row < 0) return Sticky::Full;
+        row = free_row;
+        Pin n{};
+        for (int k = 0; k < spec.n; ++k) { n.key[k] = spec.key[k]; n.tokens[k] = spec.tokens[k]; }
+        n.n = (uint32_t)spec.n;
+        n.made_ns = now;
+        std::memcpy(static_cast<void*>(&P[row]), &n, sizeof(Pin));
+        ++hdr_->pins_gen;
+        hdr_->pins_change_ns = now;
+        restick();
+        /* A file that is all kept takes nothing new, and every engine's exports stop. */
+        if (hdr_->sticky_e * 4 > te.n * 3 || (tc.n > 0 && hdr_->sticky_c * 4 > tc.n * 3)) {
+            std::memset(static_cast<void*>(&P[row]), 0, sizeof(Pin));
+            restick();
+            return Sticky::TooMany;
+        }
+    } else {
+        restick();
+    }
+    r.id = P[row].key[0];
+    r.sticky_entries = hdr_->sticky_e;
+    r.sticky_ckpts = hdr_->sticky_c;
+    if (out) *out = r;
+    return whole ? Sticky::Done : Sticky::Pending;
+}
+
+std::vector<SharedPrefixStore::PinInfo> SharedPrefixStore::pins() {
+    std::vector<PinInfo> v;
+    if (!enabled()) return v;
+    const Table te = table(false);
+    const Table tc = table(true);
+    Lock lk(this);
+    const uint64_t now = now_ns();
+    const Pin* P = pin_table();
+    for (int64_t i = 0; i < kPinCap; ++i) {
+        if (P[i].n == 0) continue;
+        PinInfo o;
+        o.id = P[i].key[0];
+        o.tokens = P[i].tokens[0];
+        o.age_s = now > P[i].made_ns ? (double)(now - P[i].made_ns) * 1e-9 : 0.0;
+        for (uint32_t k = 0; k < P[i].n && !o.kept; ++k) {
+            const int32_t end = idx_find(te, P[i].key[k]);
+            if (end < 0 || te.slots[end].state != kReady || !(te.slots[end].flags & kKept)) continue;
+            o.kept = true;
+            o.kept_tokens = (te.slots[end].depth + 1) * geo_.block_tokens;
+            for (int32_t at = end; at >= 0;) {
+                const Slot& S = te.slots[at];
+                if (S.state != kReady) break;
+                ++o.entries;
+                if (tc.n > 0) {
+                    const int32_t c = idx_find(tc, S.key);
+                    if (c >= 0 && tc.slots[c].state == kReady && (tc.slots[c].flags & kKept) &&
+                        tc.slots[c].lin == S.lin) {
+                        ++o.snapshots;
+                        o.resume_tokens = std::max(o.resume_tokens, tc.slots[c].depth);
+                    }
+                }
+                at = S.depth > 0 ? idx_find(te, S.parent) : -1;
+            }
+            if (tc.n <= 0) o.resume_tokens = o.kept_tokens;
+        }
+        v.push_back(o);
+    }
+    return v;
+}
+
+SharedPrefixStore::Drop SharedPrefixStore::drop(const BlockHash& id, int64_t* entries_out,
+                                                int64_t* ckpts_out) {
+    if (entries_out) *entries_out = 0;
+    if (ckpts_out) *ckpts_out = 0;
+    if (!enabled()) return Drop::NotFound;
+    const Table te = table(false);
+    const Table tc = table(true);
+    Lock lk(this);
+    const int32_t end = idx_find(te, id);
+    if (end < 0 || te.slots[end].state != kReady) return Drop::NotFound;
+    if (te.slots[end].flags & kKept) return Drop::Kept;
+    /* The chain, and how many blocks follow each of its blocks. */
+    std::vector<int32_t> chain;
+    std::unordered_map<BlockHash, int32_t, BlockHashHash> kids;
+    for (int32_t at = end; at >= 0;) {
+        const Slot& S = te.slots[at];
+        if (S.state != kReady) break;
+        chain.push_back(at);
+        kids.emplace(S.key, 0);
+        at = S.depth > 0 ? idx_find(te, S.parent) : -1;
+    }
+    for (int64_t s = 0; s < te.n; ++s) {
+        const Slot& S = te.slots[s];
+        if (S.state != kReady || S.depth <= 0) continue;
+        auto k = kids.find(S.parent);
+        if (k != kids.end()) ++k->second;
+    }
+    if (kids[id] > 0) return Drop::HasChildren;
+    int64_t ne = 0, nc = 0;
+    for (size_t i = 0; i < chain.size(); ++i) {
+        Slot& S = te.slots[chain[i]];
+        /* Another prompt runs through this block, or a pin keeps it: the rest stays. */
+        if ((S.flags & kKept) || kids[S.key] > (i == 0 ? 0 : 1)) break;
+        if (tc.n > 0) {
+            const int32_t c = idx_find(tc, S.key);
+            if (c >= 0 && tc.slots[c].state == kReady && !(tc.slots[c].flags & kKept)) {
+                idx_erase(tc, S.key);
+                tc.slots[c].state = kFree;
+                tc.slots[c].flags = 0;
+                tc.slots[c].gen.fetch_add(1, std::memory_order_acq_rel);
+                --*tc.ready; --*tc.used;
+                ++nc;
+            }
+        }
+        idx_erase(te, S.key);
+        S.state = kFree;
+        S.flags = 0;
+        S.gen.fetch_add(1, std::memory_order_acq_rel);
+        --*te.ready; --*te.used;
+        ++ne;
+    }
+    if (entries_out) *entries_out = ne;
+    if (ckpts_out) *ckpts_out = nc;
+    return Drop::Done;
+}
+
+void SharedPrefixStore::maintain(bool force) {
+    if (!enabled()) return;
+    const uint64_t now = now_ns();
+    if (hdr_->restick_due.load(std::memory_order_relaxed) &&
+        (force || now < hdr_->restick_ns || now - hdr_->restick_ns > kRestickNs)) {
+        Lock lk(this);
+        if (hdr_->restick_due.load(std::memory_order_relaxed)) restick();
+    }
+    if (autosave_.empty() || hdr_->pins_gen == hdr_->saved_gen ||
+        saver_busy_.load(std::memory_order_acquire))
+        return;
+    if (now < hdr_->pins_change_ns || now - hdr_->pins_change_ns < kSaveQuietNs) return;
+    uint64_t gen = 0;
+    {
+        Lock lk(this);
+        if (hdr_->pins_gen == hdr_->saved_gen) return;
+        if (hdr_->saving_ns != 0 && now > hdr_->saving_ns && now - hdr_->saving_ns < kSaveStaleNs)
+            return;                                  /* another engine is at it */
+        hdr_->saving_ns = now;
+        gen = hdr_->pins_gen;
+    }
+    if (saver_.joinable()) saver_.join();
+    saver_busy_.store(true, std::memory_order_release);
+    saver_ = std::thread([this, gen] { save_claimed(gen); });
+}
+
+void SharedPrefixStore::save_claimed(uint64_t gen) {
+    SaveStats st;
+    const uint64_t t0 = rad_mono_ns();
+    const int rc = save(autosave_, true, &st);
+    {
+        Lock lk(this);
+        /* A failed save is not tried again until the pins next change: a full disk would
+         * otherwise be written to every tick. */
+        hdr_->saved_gen = gen;
+        hdr_->saving_ns = 0;
+    }
+    if (rc == RAD_OK)
+        RAD_INFO("shared prefix cache: saved %lld pin(s), %lld kept entries and %lld snapshot(s), "
+                 "%s in %.1f s (%s)", (long long)st.pins, (long long)st.entries,
+                 (long long)st.ckpts, humanb(st.bytes).c_str(),
+                 (double)(rad_mono_ns() - t0) * 1e-9, autosave_.c_str());
+    else
+        RAD_WARN("shared prefix cache: could not save the pinned prompts to %s: %s",
+                 autosave_.c_str(), std::strerror(errno));
+    saver_busy_.store(false, std::memory_order_release);
+}
+
+void SharedPrefixStore::set_autosave(const std::string& path) { autosave_ = path; }
+
+/* ------------------------------------------------------------------ on disk */
+
+namespace {
+struct SaveHead {
+    uint64_t magic;
+    uint32_t version, id_len;
+    int64_t  entry_bytes, ckpt_bytes, block_tokens;
+};
+struct SaveRec {
+    uint32_t kind;       /* 1 entry, 2 snapshot, 3 pin, 0 end */
+    uint32_t n_children;
+    BlockHash key, parent;
+    uint64_t sum, lin;
+    int64_t  depth;
+};
+bool write_all(int fd, const void* p, size_t n) {
+    const char* b = static_cast<const char*>(p);
+    while (n > 0) {
+        const ssize_t w = ::write(fd, b, n);
+        if (w < 0) { if (errno == EINTR) continue; return false; }
+        b += w; n -= (size_t)w;
+    }
+    return true;
+}
+bool read_all(int fd, void* p, size_t n) {
+    char* b = static_cast<char*>(p);
+    while (n > 0) {
+        const ssize_t r = ::read(fd, b, n);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) { errno = EIO; return false; }
+        b += r; n -= (size_t)r;
+    }
+    return true;
+}
+}  // namespace
+
+int SharedPrefixStore::save(const std::string& path, bool kept_only, SaveStats* out) {
+    if (out) *out = SaveStats{};
+    if (!enabled() || path.empty()) return RAD_E_INVAL;
+    struct Want { int32_t slot; uint64_t gen; int64_t depth; };
+    std::vector<Want> we, wc;
+    std::vector<Pin> pins;
+    std::string identity;
+    {
+        Lock lk(this);
+        const uint64_t now = now_ns();
+        identity.assign(hdr_->id, hdr_->id_len);
+        for (const bool ck : { false, true }) {
+            const Table t = table(ck);
+            for (int64_t s = 0; s < t.n; ++s) {
+                const Slot& S = t.slots[s];
+                if (S.state != kReady || expired(S, now)) continue;
+                if (kept_only && !(S.flags & kKept)) continue;
+                (ck ? wc : we).push_back({ (int32_t)s, S.gen.load(std::memory_order_relaxed),
+                                           S.depth });
+            }
+        }
+        const Pin* P = pin_table();
+        for (int64_t i = 0; i < kPinCap; ++i)
+            if (P[i].n != 0) pins.push_back(P[i]);
+    }
+    /* A chain's first blocks first, so a load that runs out of room has kept what can be hit. */
+    std::stable_sort(we.begin(), we.end(), [](const Want& a, const Want& b) { return a.depth < b.depth; });
+    const std::string tmp = path + ".tmp";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return RAD_E_IO;
+    SaveStats st;
+    bool ok = true;
+    SaveHead h{};
+    h.magic = kSaveMagic; h.version = 1; h.id_len = (uint32_t)identity.size();
+    h.entry_bytes = geo_.entry_bytes; h.ckpt_bytes = geo_.ckpt_bytes; h.block_tokens = geo_.block_tokens;
+    ok = write_all(fd, &h, sizeof h) && write_all(fd, identity.data(), identity.size());
+    std::vector<char> buf((size_t)std::max(geo_.entry_bytes, geo_.ckpt_bytes));
+    std::vector<int32_t> toks((size_t)geo_.block_tokens);
+    for (const bool ck : { false, true }) {
+        const Table t = table(ck);
+        for (const Want& w : ck ? wc : we) {
+            if (!ok) break;
+            SaveRec r{};
+            {
+                Lock lk(this);
+                const Slot& S = t.slots[w.slot];
+                if (S.state != kReady || S.gen.load(std::memory_order_relaxed) != w.gen) {
+                    ++st.skipped;
+                    continue;
+                }
+                r.kind = ck ? 2 : 1; r.n_children = S.n_children;
+                r.key = S.key; r.parent = S.parent; r.sum = S.sum; r.lin = S.lin; r.depth = S.depth;
+                if (!ck)
+                    std::memcpy(toks.data(), t.tok + (int64_t)w.slot * geo_.block_tokens,
+                                toks.size() * sizeof(int32_t));
+            }
+            std::memcpy(buf.data(), t.pay + (int64_t)w.slot * t.pay_bytes, (size_t)t.pay_bytes);
+            if (t.slots[w.slot].gen.load(std::memory_order_acquire) != w.gen ||
+                sum(buf.data(), (size_t)t.pay_bytes) != r.sum) {
+                ++st.skipped;
+                continue;
+            }
+            ok = write_all(fd, &r, sizeof r) &&
+                 (ck || write_all(fd, toks.data(), toks.size() * sizeof(int32_t))) &&
+                 write_all(fd, buf.data(), (size_t)t.pay_bytes);
+            ++(ck ? st.ckpts : st.entries);
+            st.bytes += t.pay_bytes;
+        }
+    }
+    for (const Pin& p : pins) {
+        if (!ok) break;
+        SaveRec r{};
+        r.kind = 3;
+        ok = write_all(fd, &r, sizeof r) && write_all(fd, &p, sizeof p);
+        ++st.pins;
+    }
+    SaveRec end{};
+    end.sum = kSaveEnd;
+    ok = ok && write_all(fd, &end, sizeof end) && ::fsync(fd) == 0;
+    const int e = errno;
+    ::close(fd);
+    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+        const int e2 = ok ? errno : e;
+        ::unlink(tmp.c_str());
+        errno = e2;
+        return RAD_E_IO;
+    }
+    if (out) *out = st;
+    return RAD_OK;
+}
+
+int SharedPrefixStore::load(const std::string& path, SaveStats* out) {
+    if (out) *out = SaveStats{};
+    if (!enabled() || path.empty()) return RAD_E_INVAL;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return RAD_E_IO;
+    struct Closer { int fd; ~Closer() { ::close(fd); } } closer{ fd };
+    SaveHead h{};
+    if (!read_all(fd, &h, sizeof h) || h.magic != kSaveMagic || h.version != 1 ||
+        h.id_len > (uint32_t)kHeaderBytes)
+        return RAD_E_FORMAT;
+    std::string identity(h.id_len, '\0');
+    if (!read_all(fd, identity.data(), identity.size())) return RAD_E_FORMAT;
+    std::string mine;
+    {
+        Lock lk(this);
+        mine.assign(hdr_->id, hdr_->id_len);
+    }
+    /* The header keeps as much of the identity as it has room for; compare that much. */
+    if (identity.compare(0, mine.size(), mine) != 0 || h.entry_bytes != geo_.entry_bytes ||
+        h.ckpt_bytes != geo_.ckpt_bytes || h.block_tokens != geo_.block_tokens)
+        return RAD_E_FORMAT;
+    SaveStats st;
+    std::vector<char> buf((size_t)std::max(geo_.entry_bytes, geo_.ckpt_bytes));
+    std::vector<int32_t> toks((size_t)geo_.block_tokens);
+    std::vector<Pin> pins;
+    bool ended = false;
+    for (;;) {
+        SaveRec r{};
+        if (!read_all(fd, &r, sizeof r)) break;
+        if (r.kind == 0) { ended = r.sum == kSaveEnd; break; }
+        if (r.kind == 1) {
+            if (!read_all(fd, toks.data(), toks.size() * sizeof(int32_t)) ||
+                !read_all(fd, buf.data(), (size_t)geo_.entry_bytes))
+                break;
+            if (sum(buf.data(), (size_t)geo_.entry_bytes) != r.sum) { ++st.skipped; continue; }
+            const Put p = put(false, r.key, r.parent, toks.data(), buf.data(), r.sum, r.lin,
+                              r.depth, (uint8_t)r.n_children);
+            if (p == Put::Stored || p == Put::Exists) { ++st.entries; st.bytes += geo_.entry_bytes; }
+            else ++st.skipped;
+        } else if (r.kind == 2) {
+            if (geo_.ckpt_bytes <= 0 || !read_all(fd, buf.data(), (size_t)geo_.ckpt_bytes)) break;
+            if (sum(buf.data(), (size_t)geo_.ckpt_bytes) != r.sum) { ++st.skipped; continue; }
+            const Put p = put(true, r.key, BlockHash{}, nullptr, buf.data(), r.sum, r.lin,
+                              r.depth, 0);
+            if (p == Put::Stored || p == Put::Exists) { ++st.ckpts; st.bytes += geo_.ckpt_bytes; }
+            else ++st.skipped;
+        } else if (r.kind == 3) {
+            Pin p{};
+            if (!read_all(fd, &p, sizeof p)) break;
+            if (p.n >= 1 && p.n <= 3) pins.push_back(p);
+        } else {
+            break;
+        }
+    }
+    for (const Pin& p : pins) {
+        PinSpec s;
+        s.n = (int)p.n;
+        for (uint32_t k = 0; k < p.n; ++k) { s.key[k] = p.key[k]; s.tokens[k] = p.tokens[k]; }
+        const Sticky rc = set_sticky(s, true, true, nullptr);
+        if (rc == Sticky::Done || rc == Sticky::Pending) ++st.pins;
+        else ++st.skipped;
+    }
+    if (ended && path == autosave_) {
+        Lock lk(this);
+        hdr_->saved_gen = hdr_->pins_gen;      /* what is on disk is what was just put back */
+    }
+    if (out) *out = st;
+    return ended ? RAD_OK : RAD_E_FORMAT;
+}
+
+SharedPrefixStore::Listing SharedPrefixStore::list(const ListOptions& o) {
+    Listing L;
+    if (!enabled()) return L;
+    struct Row {
+        BlockHash key, parent;
+        uint64_t gen, lin, used_ns, made_ns;
+        int64_t depth;
+        int32_t slot;
+        uint8_t flags;
+        uint8_t kids = 0;        /* saturating */
+        int32_t ck = -1;         /* index into cks: the snapshot of its lineage on it */
+    };
+    struct Ck { BlockHash key; uint64_t lin, used_ns; int64_t pos; };
+    std::vector<Row> rows;
+    std::vector<Ck> cks;
+    uint64_t now = 0;
+    {
+        Lock lk(this);
+        now = now_ns();
+        const Table te = table(false);
+        rows.reserve((size_t)std::max<int64_t>(hdr_->ready_e, 0));
+        for (int64_t s = 0; s < te.n; ++s) {
+            const Slot& S = te.slots[s];
+            if (S.state != kReady || expired(S, now)) continue;
+            Row r;
+            r.key = S.key; r.parent = S.parent;
+            r.gen = S.gen.load(std::memory_order_relaxed);
+            r.lin = S.lin; r.used_ns = S.used_ns; r.made_ns = S.made_ns;
+            r.depth = S.depth; r.slot = (int32_t)s; r.flags = S.flags;
+            rows.push_back(r);
+        }
+        const Table tc = table(true);
+        cks.reserve((size_t)std::max<int64_t>(hdr_->ready_c, 0));
+        for (int64_t s = 0; s < tc.n; ++s) {
+            const Slot& S = tc.slots[s];
+            if (S.state != kReady || expired(S, now)) continue;
+            cks.push_back({ S.key, S.lin, S.used_ns, S.depth });
+        }
+    }
+    const int64_t bt = geo_.block_tokens;
+    std::unordered_map<BlockHash, int32_t, BlockHashHash> at;
+    at.reserve(rows.size() * 2);
+    for (size_t i = 0; i < rows.size(); ++i) at.emplace(rows[i].key, (int32_t)i);
+    for (size_t i = 0; i < cks.size(); ++i) {
+        auto e = at.find(cks[i].key);
+        if (e != at.end() && rows[(size_t)e->second].lin == cks[i].lin)
+            rows[(size_t)e->second].ck = (int32_t)i;
+    }
+    std::vector<int32_t> up(rows.size(), -1);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].depth <= 0) continue;
+        auto p = at.find(rows[i].parent);
+        if (p == at.end() || rows[(size_t)p->second].depth != rows[i].depth - 1) continue;
+        up[i] = p->second;
+        if (rows[(size_t)p->second].kids < 255) ++rows[(size_t)p->second].kids;
+    }
+    struct Walked { Prompt p; uint64_t used = 0; int32_t end = -1, first = -1; };
+    std::vector<Walked> found;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].kids != 0) continue;
+        Walked w;
+        Prompt& p = w.p;
+        p.id = rows[i].key;
+        p.tokens = (rows[i].depth + 1) * bt;
+        p.sticky = (rows[i].flags & kKept) != 0;
+        p.age_s = now > rows[i].made_ns ? (double)(now - rows[i].made_ns) * 1e-9 : 0.0;
+        w.end = (int32_t)i;
+        int32_t a = (int32_t)i;
+        for (;; a = up[(size_t)a]) {
+            const Row& r = rows[(size_t)a];
+            ++p.entries;
+            p.bytes += geo_.entry_bytes;
+            w.used = std::max(w.used, r.used_ns);
+            if (r.flags & kKept) ++p.sticky_entries;
+            if (r.ck >= 0) {
+                ++p.snapshots;
+                p.bytes += geo_.ckpt_bytes;
+                p.resume_tokens = std::max(p.resume_tokens, cks[(size_t)r.ck].pos);
+            }
+            if (r.kids > 1 && a != (int32_t)i && p.shared_tokens == 0)
+                p.shared_tokens = (r.depth + 1) * bt;
+            if (up[(size_t)a] < 0) break;
+        }
+        w.first = a;
+        p.complete = rows[(size_t)a].depth == 0;
+        if (n_c_ <= 0) p.resume_tokens = p.tokens;
+        if (!p.complete) {
+            p.resume_tokens = 0;
+            ++L.n_incomplete;
+            L.incomplete_entries += p.entries;
+            if (!o.incomplete) continue;
+        } else {
+            ++L.n_prompts;
+        }
+        p.idle_s = now > w.used ? (double)(now - w.used) * 1e-9 : 0.0;
+        found.push_back(std::move(w));
+    }
+    std::sort(found.begin(), found.end(), [](const Walked& a, const Walked& b) {
+        if (a.p.sticky != b.p.sticky) return a.p.sticky;
+        return a.used != b.used ? a.used > b.used : a.p.tokens > b.p.tokens;
+    });
+    if (o.limit >= 0 && (int64_t)found.size() > o.limit) found.resize((size_t)o.limit);
+
+    /* The previews: token ids of blocks whose slots have not changed hands since the copy. */
+    const int64_t pv = std::min<int64_t>(std::max<int64_t>(o.preview_tokens, 0), 4096);
+    if (pv > 0 && !found.empty()) {
+        const int64_t nb = (pv + bt - 1) / bt;
+        struct Want { size_t f; bool head; std::vector<int32_t> slots; std::vector<uint64_t> gens; };
+        std::vector<Want> wants;
+        for (size_t f = 0; f < found.size(); ++f) {
+            const Walked& w = found[f];
+            /* The end's last blocks, in chain order. */
+            Want t{ f, false, {}, {} };
+            for (int32_t a = w.end; a >= 0 && (int64_t)t.slots.size() < nb; a = up[(size_t)a]) {
+                t.slots.push_back(rows[(size_t)a].slot);
+                t.gens.push_back(rows[(size_t)a].gen);
+            }
+            std::reverse(t.slots.begin(), t.slots.end());
+            std::reverse(t.gens.begin(), t.gens.end());
+            wants.push_back(std::move(t));
+            if (!w.p.complete) continue;
+            /* The start: the blocks of depth 0..nb-1, found by walking the whole way down. */
+            Want h{ f, true, {}, {} };
+            std::vector<int32_t> chain;
+            for (int32_t a = w.end; a >= 0; a = up[(size_t)a])
+                if (rows[(size_t)a].depth < nb) chain.push_back(a);
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                h.slots.push_back(rows[(size_t)*it].slot);
+                h.gens.push_back(rows[(size_t)*it].gen);
+            }
+            wants.push_back(std::move(h));
+        }
+        Lock lk(this);
+        const Table te = table(false);
+        for (const Want& w : wants) {
+            std::vector<int32_t> ids;
+            bool ok = true;
+            for (size_t k = 0; k < w.slots.size() && ok; ++k) {
+                const Slot& S = te.slots[w.slots[k]];
+                ok = S.state == kReady && S.gen.load(std::memory_order_relaxed) == w.gens[k];
+                if (ok) ids.insert(ids.end(), te.tok + (int64_t)w.slots[k] * bt,
+                                   te.tok + ((int64_t)w.slots[k] + 1) * bt);
+            }
+            if (!ok) continue;
+            Prompt& p = found[w.f].p;
+            if (w.head) {
+                if ((int64_t)ids.size() > pv) ids.resize((size_t)pv);
+                p.head = std::move(ids);
+            } else {
+                if ((int64_t)ids.size() > pv) ids.erase(ids.begin(), ids.end() - pv);
+                p.tail = std::move(ids);
+            }
+        }
+    }
+    L.prompts.reserve(found.size());
+    for (Walked& w : found) L.prompts.push_back(std::move(w.p));
+    return L;
+}
+
 int SharedPrefixStore::attach(const std::string& file) {
     close();
     path_ = file;
@@ -833,9 +1620,10 @@ void SharedPrefixStore::set_policy(int64_t ttl_ns, int64_t fresh_ns, int64_t evi
     if (evict_sample >= 0) hdr_->evict_sample = std::clamp<int64_t>(evict_sample, 1, 4096);
 }
 
-int64_t SharedPrefixStore::clear() {
+int64_t SharedPrefixStore::clear(bool pins) {
     if (!enabled()) return 0;
     Lock lk(this);
+    if (pins) std::memset(static_cast<void*>(pin_table()), 0, (size_t)kPinCap * sizeof(Pin));
     int64_t gone = 0;
     for (const bool ckpt : { false, true }) {
         const Table t = table(ckpt);
@@ -845,11 +1633,13 @@ int64_t SharedPrefixStore::clear() {
             Slot& S = t.slots[s];
             if (S.state != kReady) continue;
             S.state = kFree;
+            S.flags = 0;
             S.gen.fetch_add(1, std::memory_order_acq_rel);
             ++gone;
         }
         rebuild(t);
     }
+    restick();
     return gone;
 }
 
@@ -881,6 +1671,7 @@ SharedPrefixStore::Stats SharedPrefixStore::stats() const {
     s.evictions = h->evictions; s.ckpt_evictions = h->ckpt_evictions;
     s.differs = h->differs; s.rebuilds = h->rebuilds;
     s.bad_reads = h->bad_reads.load(std::memory_order_relaxed);
+    s.sticky_entries = h->sticky_e; s.sticky_ckpts = h->sticky_c;
     return s;
 }
 

@@ -255,7 +255,11 @@ void Metrics::sample(const SchedMetrics& m) {
     g_sh_floor_.set((double)m.shared_floor_tokens);
     g_sh_import_bps_.set(m.shared_import_bytes_per_s);
     g_sh_prefill_tps_.set(m.shared_prefill_tokens_per_s);
-    for (int i = 0; i < 7; ++i) g_sh_file_[i].set((double)m.shared_file[i]);
+    for (int i = 0; i < 9; ++i) g_sh_file_[i].set((double)m.shared_file[i]);
+    c_sh_restore_ns_.advance_to(m.shared_restore_ns);
+    c_sh_restored_.advance_to(m.shared_restored);
+    c_sh_refetched_.advance_to(m.shared_ckpt_refetched);
+    g_sh_restore_tps_.set(m.shared_restore_tokens_per_s);
     c_sh_import_ns_.advance_to(m.shared_import_ns);
     c_sh_export_ns_.advance_to(m.shared_export_ns);
     c_cut_no_snapshot_.advance_to(m.hit_cut_no_snapshot);
@@ -669,6 +673,11 @@ std::string Metrics::render() const {
         labelled("radiance:prefix_shared_imported_total", "what", "entries", c_sh_imported_.get());
         labelled("radiance:prefix_shared_imported_total", "what", "snapshots",
                  c_sh_ckpt_imported_.get());
+        w.counter("radiance:prefix_shared_snapshots_refetched_total",
+                  "Snapshots taken from the shared prefix cache for a prompt whose cache entries "
+                  "this engine still held but whose own snapshots it had given up (counted in "
+                  "imported_total too): each is a whole prefill not repeated.", L,
+                  c_sh_refetched_.get());
         w.counter("radiance:prefix_shared_imports_total",
                   "Admissions that took part of their prompt from the shared prefix cache.", L,
                   c_sh_imports_.get());
@@ -689,13 +698,13 @@ std::string Metrics::render() const {
                   c_sh_released_.get());
         w.help("radiance:prefix_shared_file",
                "The shared prefix cache file itself, the same from every engine that has it "
-               "open: entries and snapshots held, the slots for each, and since the file was "
-               "made its evictions, reads a checksum refused and index rebuilds after a holder "
-               "died.", "gauge");
-        static const char* const kFile[7] = { "entries", "snapshots", "entry_slots",
+               "open: entries and snapshots held, the slots for each, since the file was made "
+               "its evictions, reads a checksum refused and index rebuilds after a holder died, "
+               "and the entries and snapshots kept by a sticky prompt.", "gauge");
+        static const char* const kFile[9] = { "entries", "snapshots", "entry_slots",
                                               "snapshot_slots", "evictions", "bad_reads",
-                                              "rebuilds" };
-        for (int i = 0; i < 7; ++i)
+                                              "rebuilds", "sticky_entries", "sticky_snapshots" };
+        for (int i = 0; i < 9; ++i)
             labelled("radiance:prefix_shared_file", "what", kFile[i], g_sh_file_[i].get());
         w.gauge("radiance:prefix_shared_min_tokens",
                 "Fewest tokens this engine imports from the shared prefix cache: "
@@ -708,13 +717,25 @@ std::string Metrics::render() const {
         w.gauge("radiance:prefix_shared_prefill_tokens_per_second",
                 "Smoothed prefill rate of this engine's prefill-only steps, which an import is "
                 "weighed against; 0 until one has run.", L, g_sh_prefill_tps_.get());
+        w.gauge("radiance:prefix_shared_restore_tokens_per_second",
+                "Smoothed rate at which this engine brings cached tokens from its host tier "
+                "back to the card at admission; 0 until one has. A hit through the shared "
+                "prefix cache pays this and the import before it.", L, g_sh_restore_tps_.get());
         w.help("radiance:prefix_shared_seconds_total",
                "Step-thread time spent copying to and from the shared prefix cache, by "
-               "direction.", "counter");
+               "direction, and (restore) bringing entries from the host tier back to the card "
+               "on an engine that shares its cache: the time a hit costs with the file "
+               "(import, then restore) against without it (restore).", "counter");
         labelled("radiance:prefix_shared_seconds_total", "direction", "import",
                  (double)c_sh_import_ns_.get() * 1e-9);
         labelled("radiance:prefix_shared_seconds_total", "direction", "export",
                  (double)c_sh_export_ns_.get() * 1e-9);
+        labelled("radiance:prefix_shared_seconds_total", "direction", "restore",
+                 (double)c_sh_restore_ns_.get() * 1e-9);
+        w.counter("radiance:prefix_shared_restored_entries_total",
+                  "Cache entries brought from the host tier back to the card at admission on an "
+                  "engine that shares its cache, imported ones among them.", L,
+                  c_sh_restored_.get());
         w.help("radiance:prefix_hit_cuts_total",
                "Admissions whose prefix hit was cut, by reason: reused nothing for want of a "
                "snapshot at or below the hit, for a windowed group no window snapshot covers, or "

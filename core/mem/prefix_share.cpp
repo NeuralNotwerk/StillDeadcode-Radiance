@@ -55,6 +55,7 @@ void PrefixCache::set_shared(SharedPrefixStore* s, bool strict) {
     sh_rel_q_.clear();
     sh_import_ns_byte_ = 0;
     sh_prefill_ns_tok_ = 0;
+    sh_restore_ns_tok_ = 0;
     sh_entry_bytes_ = shared_ ? tiers_->arena_.slot_bytes() : 0;
     sh_ckpt_bytes_ = shared_ && has_linear_ ? kv_->checkpoint_bytes() : 0;
     if (shared_) {
@@ -70,6 +71,7 @@ void PrefixCache::shared_file_stats(SharedStats* s) const {
     s->file_entry_slots = shared_->entry_slots(); s->file_ckpt_slots = shared_->ckpt_slots();
     s->file_evictions = f.evictions + f.ckpt_evictions;
     s->file_bad_reads = f.bad_reads; s->file_rebuilds = f.rebuilds;
+    s->file_sticky_entries = f.sticky_entries; s->file_sticky_ckpts = f.sticky_ckpts;
 }
 
 void PrefixCache::set_shared_policy(int64_t min_tokens, int64_t max_cost_pct) {
@@ -84,6 +86,17 @@ void PrefixCache::shared_note_prefill(int64_t tokens, int64_t ns) {
      * gets, so it moves the average in proportion to its size. */
     const double a = kSmooth * std::min(1.0, (double)tokens / 512.0);
     sh_prefill_ns_tok_ = sh_prefill_ns_tok_ > 0 ? sh_prefill_ns_tok_ + a * (v - sh_prefill_ns_tok_) : v;
+}
+
+void PrefixCache::shared_note_restore(int64_t entries, int64_t ns) {
+    if (!shared_ || entries <= 0 || ns <= 0) return;
+    sh_stats_.restored += entries;
+    sh_stats_.restore_ns += ns;
+    const int64_t tokens = entries * block_size_;
+    const double v = (double)ns / (double)tokens;
+    /* As a prefill step is weighed: a restore of a few blocks is mostly its fixed cost. */
+    const double a = kSmooth * std::min(1.0, (double)tokens / 512.0);
+    sh_restore_ns_tok_ = sh_restore_ns_tok_ > 0 ? sh_restore_ns_tok_ + a * (v - sh_restore_ns_tok_) : v;
 }
 
 int64_t PrefixCache::shared_floor_tokens() const {
@@ -212,8 +225,8 @@ int64_t PrefixCache::shared_export_step(int64_t budget_bytes, HostArena* ck_stor
                     lin = SharedPrefixStore::lineage(x.lin, sum, key);
                 }
                 const SharedPrefixStore::Put put = shared_->put_entry(
-                    key, e->second.tokens.data(), bytes, sum, lin, (int64_t)x.cursor,
-                    e->second.n_children);
+                    key, x.cursor > 0 ? x.hs[x.cursor - 1] : BlockHash{}, e->second.tokens.data(),
+                    bytes, sum, lin, (int64_t)x.cursor, e->second.n_children);
                 moved += entry_bytes;
                 if (put == SharedPrefixStore::Put::Refused) {
                     /* Nothing in the file is older than this burst. What follows would be
@@ -446,6 +459,109 @@ uint64_t PrefixCache::sh_local_lineage(const std::vector<BlockHash>& hs, int64_t
 
 /* ------------------------------------------------------------------ import */
 
+void PrefixCache::sh_adopt_ckpt(const BlockHash& prefix, int64_t pos, int32_t slot, uint64_t sid,
+                                uint64_t now) {
+    Ckpt c;
+    c.prefix = prefix;
+    c.session = sid;
+    c.pos = pos;
+    c.slot = slot;
+    c.valid = true;
+    c.shared = true;
+    c.used = c.made = ++clock_;
+    c.used_ns = now;
+    ck_by_prefix_.emplace(c.prefix, c);
+    ++ck_positions_[c.pos];
+    ck_by_session_[sid].push_back(c.prefix);
+    tiers_->note_snapshot(c.prefix, c.slot, c.pos);
+    ++sh_stats_.ckpt_imported;
+}
+
+/* An engine keeps far more entries than snapshots (a snapshot is hundreds of entries' bytes), so
+ * a prompt often outlives its snapshots here: the blocks are all held and a hit on them reuses
+ * nothing, because recurrent state can only be resumed from a snapshot. The file's share for
+ * snapshots is sized apart from any engine's store and tends to hold what this one gave up, its
+ * own exports included. One snapshot read is then worth the whole prefill it stands for. */
+void PrefixCache::sh_import_ckpt(const std::vector<BlockHash>& hs,
+                                 const std::vector<int32_t>& tokens, int64_t n_have,
+                                 HostArena* ck_store) {
+    IdleTiers& T = *tiers_;
+    /* The deepest block of the held run this cache can resume from. */
+    int64_t have = -1;
+    for (auto pit = ck_positions_.upper_bound(n_have * block_size_);
+         pit != ck_positions_.begin() && have < 0;) {
+        --pit;
+        if (pit->first <= 0 || pit->first % block_size_) continue;
+        const int64_t b = pit->first / block_size_ - 1;
+        auto c = ck_by_prefix_.find(hs[(size_t)b]);
+        if (c != ck_by_prefix_.end() && c->second.valid && !c->second.doomed &&
+            c->second.pos == pit->first)
+            have = b;
+    }
+    if (have >= n_have - 1) return;
+    const uint64_t now = rad_mono_ns();
+    /* Its own miss key: the entries' miss is keyed by the first block not held. */
+    BlockHash mk = hs[(size_t)(n_have - 1)];
+    mk.hi ^= 0x736e6170736e6170ull;
+    {
+        auto miss = sh_miss_.find(mk);
+        if (miss != sh_miss_.end() && now - miss->second < kMissNs) return;
+    }
+    auto missed = [&]() {
+        if (sh_miss_.size() > 4096) sh_miss_.clear();
+        sh_miss_[mk] = now;
+    };
+    std::vector<SharedPrefixStore::Meta> metas;
+    const int64_t run = shared_->find_run(hs.data(), n_have, tokens.data(), &metas);
+    bool refused = false;
+    for (int64_t b = run - 1; b > have; --b) {
+        const SharedPrefixStore::Meta& m = metas[(size_t)b];
+        const BlockHash& key = hs[(size_t)b];
+        if (!m.has_ckpt || m.ck_pos != (b + 1) * block_size_) continue;
+        /* A stale one of this cache's under the key is not replaced under a reader. */
+        if (ck_by_prefix_.count(key)) continue;
+        if (sh_strict_) {
+            /* Only over the bytes this cache holds: the file's entry under the key must be this
+             * cache's own variant, and the snapshot computed over it. */
+            uint64_t lin = 0;
+            {
+                std::lock_guard lk(T.mu_);
+                auto r = T.recs_.find(key);
+                if (r != T.recs_.end() && r->second.sh_lin != 0 &&
+                    (r->second.host_slot >= 0 || r->second.sh_released))
+                    lin = r->second.sh_lin;
+            }
+            if (lin == 0) lin = sh_local_lineage(hs, b + 1);
+            if (lin == 0 || lin != m.lin || m.ck_lin != m.lin) { refused = true; continue; }
+        }
+        if (!sh_worth((b - have) * block_size_, ck_store->slot_bytes())) {
+            ++sh_stats_.cost_skips;
+            break;
+        }
+        const uint64_t t_read = rad_mono_ns();
+        const int32_t slot = sh_ckpt_slot();
+        if (slot < 0) { ++sh_stats_.no_room; break; }
+        void* dst = ck_store->at(slot);
+        int64_t pos = 0;
+        if (!dst || !shared_->read_ckpt(key, dst, m.ck_lin, &pos) || pos != (b + 1) * block_size_) {
+            kv_->free_checkpoint(slot);
+            continue;
+        }
+        const uint64_t sid = kSharedId | ++sh_seq_;
+        sh_adopt_ckpt(key, pos, slot, sid, now);
+        T.note_session(sid, std::vector<BlockHash>(hs.begin(), hs.begin() + (b + 1)), pos, now);
+        ++sh_stats_.ckpt_refetched;
+        ++sh_stats_.imports;
+        sh_stats_.import_ns += (int64_t)(rad_mono_ns() - t_read);
+        RAD_DEBUG("shared prefix cache: fetched the snapshot at token %lld for a chain this "
+                  "engine holds; its own deepest was at %lld", (long long)pos,
+                  (long long)((have + 1) * block_size_));
+        return;
+    }
+    if (refused) ++sh_stats_.lineage_rejects;
+    missed();
+}
+
 int64_t PrefixCache::shared_import(const std::vector<int32_t>& tokens,
                                    const std::vector<MMContentKey>& mm, HostArena* ck_store) {
     if (!shared_ || !enabled_ || !tiers_ || !tiers_->host_on() || !demotable_ || tokens.empty())
@@ -465,6 +581,7 @@ int64_t PrefixCache::shared_import(const std::vector<int32_t>& tokens,
         if (it == map_.end()) break;
         if (!same_tokens(it->second, tokens.data() + i0 * block_size_)) return 0;
     }
+    if (has_linear_ && i0 > 0) sh_import_ckpt(hs, tokens, i0, ck_store);
     if (i0 >= n_use) return 0;
 
     const uint64_t now = rad_mono_ns();
@@ -649,22 +766,8 @@ int64_t PrefixCache::shared_import(const std::vector<int32_t>& tokens,
     if (k <= 0) { ++sh_stats_.no_room; return missed(); }
 
     const uint64_t sid = kSharedId | ++sh_seq_;
-    for (const Got& g : got) {
-        Ckpt c;
-        c.prefix = hs[(size_t)(i0 + g.b)];
-        c.session = sid;
-        c.pos = (i0 + g.b + 1) * block_size_;
-        c.slot = g.slot;
-        c.valid = true;
-        c.shared = true;
-        c.used = c.made = ++clock_;
-        c.used_ns = now;
-        ck_by_prefix_.emplace(c.prefix, c);
-        ++ck_positions_[c.pos];
-        ck_by_session_[sid].push_back(c.prefix);
-        T.note_snapshot(c.prefix, c.slot, c.pos);
-        ++sh_stats_.ckpt_imported;
-    }
+    for (const Got& g : got)
+        sh_adopt_ckpt(hs[(size_t)(i0 + g.b)], (i0 + g.b + 1) * block_size_, g.slot, sid, now);
     /* A row, so the session view shows the conversation and a sweep weighs it like any other. */
     T.note_session(sid, std::vector<BlockHash>(hs.begin(), hs.begin() + (i0 + k)),
                    (i0 + k) * block_size_, now);

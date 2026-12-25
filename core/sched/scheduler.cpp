@@ -5750,7 +5750,11 @@ SchedMetrics Scheduler::metrics_locked() const {
                m.shared_floor_tokens = sc.floor_tokens;
                m.shared_import_bytes_per_s = sc.import_bytes_per_s;
                m.shared_prefill_tokens_per_s = sc.prefill_tokens_per_s;
-               for (int i = 0; i < 7; ++i) m.shared_file[i] = sc.file[i];
+               for (int i = 0; i < 9; ++i) m.shared_file[i] = sc.file[i];
+               m.shared_restored = sc.restored;
+               m.shared_restore_ns = sc.restore_ns;
+               m.shared_restore_tokens_per_s = sc.restore_tokens_per_s;
+               m.shared_ckpt_refetched = sc.ckpt_refetched;
                m.prefix_expired = pc_->expired();
                m.prefix_ckpt_expired = pc_->ckpt_expired();
                m.prefix_released = pc_->released();

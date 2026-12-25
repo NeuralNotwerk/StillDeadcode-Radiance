@@ -720,6 +720,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefix-cache-shared-fresh-ms", { "500" } },
         { "--prefix-cache-shared-evict-sample", { "256" } },
         { "--prefix-cache-shared-export-mib", { "128" } },
+        { "--prefix-cache-shared-save", { "/var/tmp/pins.save" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
         { "--handoff-mixed-quant", {} },

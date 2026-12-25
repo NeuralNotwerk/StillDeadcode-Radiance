@@ -3884,6 +3884,7 @@ void Engine::tier_tick() {
     /* ---- what landed is offered to the model's other engines -------------------------------- */
     /* A bounded slice a tick, since the sums and copies run on this thread: a long prompt's
      * export spreads over the steps that follow its publish. */
+    if (shared_prefix_.enabled()) shared_prefix_.maintain();
     if (lead.prefix.shared_export_waiting()) {
         const auto lk = sched_.hold();
         (void)lead.prefix.shared_export_step(cfg_.prefix_cache_shared_export_mib << 20,
@@ -4051,7 +4052,25 @@ void Engine::shared_prefix_open() {
     lead.prefix.set_shared(&shared_prefix_, cfg_.prefix_cache_shared_strict);
     lead.prefix.set_shared_policy(cfg_.prefix_cache_shared_min_tokens,
                                   cfg_.prefix_cache_shared_max_cost_pct);
-    if (!lead.prefix.shared_on()) shared_prefix_.close();
+    if (!lead.prefix.shared_on()) { shared_prefix_.close(); return; }
+    if (cfg_.prefix_cache_shared_save.empty()) return;
+    shared_prefix_.set_autosave(cfg_.prefix_cache_shared_save);
+    /* A file just made is empty: the boot took the last one. What was pinned comes back. */
+    if (shared_prefix_.made() && ::access(cfg_.prefix_cache_shared_save.c_str(), R_OK) == 0) {
+        SharedPrefixStore::SaveStats st;
+        const uint64_t t0 = rad_mono_ns();
+        const int rc = shared_prefix_.load(cfg_.prefix_cache_shared_save, &st);
+        if (rc == RAD_OK)
+            RAD_INFO("shared prefix cache: put back %lld pin(s), %lld entries and %lld snapshot(s) "
+                     "(%s) from %s in %.1f s", (long long)st.pins, (long long)st.entries,
+                     (long long)st.ckpts, humanb(st.bytes).c_str(),
+                     cfg_.prefix_cache_shared_save.c_str(), (double)(rad_mono_ns() - t0) * 1e-9);
+        else
+            RAD_WARN("shared prefix cache: %s is cut short or was saved for another model or KV "
+                     "layout; %lld entries and %lld pin(s) of it were put back",
+                     cfg_.prefix_cache_shared_save.c_str(), (long long)st.entries,
+                     (long long)st.pins);
+    }
 }
 
 void Engine::prefix_file_load() {
@@ -4367,6 +4386,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             if (pc.shared_on())
                 (void)b->shared_import(req, cvec_salt_for(req.sp.use_control_vector),
                                        ck_store_.mem_arena());
+            const uint64_t t_host = rad_mono_ns();
             /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
              * list cannot hold would otherwise come back only as far as it reaches. One block
              * table serves every rank, so what rank 0's cache gives up is room on every rank. */
@@ -4417,6 +4437,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                 }
             }
             ranks_[0]->tiers.note_restore((int64_t)(rad_mono_ns() - t0));
+            {
+                int64_t back = 0;
+                for (char c : ok) back += c ? 1 : 0;
+                pc.shared_note_restore(back, (int64_t)(rad_mono_ns() - t_host));
+            }
             return res;
         };
         /* An eviction that would lose an entry waits for its copy instead. Called by the prefix

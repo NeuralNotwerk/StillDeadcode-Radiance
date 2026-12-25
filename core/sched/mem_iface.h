@@ -304,7 +304,12 @@ struct IPrefixCache {
         int64_t import_ns = 0, export_ns = 0;
         int64_t cost_skips = 0, floor_tokens = 0, host_released = 0;
         double  import_bytes_per_s = 0, prefill_tokens_per_s = 0;
-        int64_t file[7] = {};   /* entries, snapshots, their slots, evictions, bad reads, rebuilds */
+        /* entries, snapshots, their slots, evictions, bad reads, rebuilds, kept entries, kept
+         * snapshots */
+        int64_t file[9] = {};
+        int64_t restored = 0, restore_ns = 0;
+        double  restore_tokens_per_s = 0;
+        int64_t ckpt_refetched = 0;
     };
     virtual SharedCounts shared_counts() const { return {}; }
     /* A step that only prefilled, for the shared cache's cost estimate. */
@@ -771,7 +776,9 @@ struct PCBinding final : IPrefixCache {
                  s.export_ns, s.cost_skips, s.floor_tokens, s.host_released, s.import_bytes_per_s,
                  s.prefill_tokens_per_s,
                  { s.file_entries, s.file_ckpts, s.file_entry_slots, s.file_ckpt_slots,
-                   s.file_evictions, s.file_bad_reads, s.file_rebuilds } };
+                   s.file_evictions, s.file_bad_reads, s.file_rebuilds, s.file_sticky_entries,
+                   s.file_sticky_ckpts },
+                 s.restored, s.restore_ns, s.restore_tokens_per_s, s.ckpt_refetched };
     }
     void note_prefill(int64_t tokens, int64_t ns) override { m->shared_note_prefill(tokens, ns); }
     /* What the shared file holds of this prompt's chain past the cache's own hold comes into the
