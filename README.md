@@ -1,3 +1,37 @@
+> [!WARNING]
+> **This is NOT the official Radiance repository.** It is an unofficial holding copy kept by [NeuralNotwerk](https://github.com/NeuralNotwerk) while the upstream repository (`codeberg.org/StillDeadcode/radiance`) is unreachable. Radiance is written and maintained by StillDeadcode. Do not report bugs for upstream here, and do not treat this copy as a release source. Once upstream has a new home, use that one.
+>
+> The upstream read-only mirror is at <https://git.radiance.stilldeadco.de/radiance/radiance-ro>.
+
+## What is in this copy
+
+`main` is upstream `main` at release 2.13.0 (`fdf733d`), unchanged apart from this notice. All upstream tags are here. Our own work is on separate branches.
+
+**To be sent upstream once the repository is back** (each is based on 2.13.0):
+
+| Branch | Change |
+|---|---|
+| [`shared-prefix-cache`](../../tree/shared-prefix-cache) | Several servers of one model share one prefix cache file in host memory (`--prefix-cache-shared`), so a prompt one server has processed is reused by the others. It adds admin routes and the `rad-pshare` tool to list, pin, evict, save, load and clear cached prompts. Pinned prompts are saved to disk and restored after a reboot. This was upstream pull request #1765 and will be reopened. |
+| [`grammar-mask-mib`](../../tree/grammar-mask-mib) | The GBNF grammar mask size becomes an option (`--grammar-mask-mib`) instead of a fixed 64 MiB. |
+| [`ml5-both-drafters`](../../tree/ml5-both-drafters) | A `mistrallarge5` container can carry both drafters. |
+
+**Needs a rebase onto current upstream first:**
+
+| Branch | Change |
+|---|---|
+| [`cascade3-nemotronh-2.12`](../../tree/cascade3-nemotronh-2.12) | `nemotronh` serves releases without a latent and with a plain DFlash2 drafter (Cascade-3-30B). Based on 2.12.0. |
+
+**Local builds, not meant for upstream as they are:**
+
+- [`nemochonk-2.13-deploy`](../../tree/nemochonk-2.13-deploy): what our NemoChonk servers run. It is 2.13.0 plus the shared prefix cache, the grammar mask option and our NemoChonk plugin ports.
+- [`nemochonk-2.12-local`](../../tree/nemochonk-2.12-local): the same plugin changes on 2.12.0.
+
+**Older branches** (based on 2.9.0 to 2.10.1): `decider`, `d1set`, `pp-dual`, `pp-dual-pr`, `pp-prefill`, `q4-exact`, `q4-exact-main`, `qwen4-generic`, `qsa-g8-gfx906`, `moe-1w128` and `deepseek41-1214-uncensored`. They are kept for reference. Some of this work, such as the `decider` and `d1set` architectures, is already in upstream `main`. `barnacle/pr1274f` is another contributor's pull request branch, kept so it is not lost.
+
+The upstream README follows unchanged.
+
+---
+
 # radiance
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
